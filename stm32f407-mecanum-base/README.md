@@ -34,9 +34,3 @@ F4C26 上电后默认锁定。要恢复手柄控制，将摇杆和方向键回�
 | [`USB_HOST/`](USB_HOST/) | USB Host 和 HID 适配层 |
 | [`Drivers/`](Drivers/) 与 [`Middlewares/`](Middlewares/) | HAL、CMSIS、USB Host 库和 FreeRTOS |
 | [`MDK-ARM/`](MDK-ARM/) | Keil 工程、启动汇编和调试配置 |
-
-## 来源与许可
-
-本工程整理自 [Yeahbot RF4 固件](https://gitee.com/Wang-Hong-Wei/rf4)。2026-12-12 对工程名、文件命名和本说明做了整理。
-
-根目录保留上游的 [GNU GPL v3 许可证](LICENSE)。第三方代码保留各自的版权及许可声明，包括 [STM32 USB Host 的 SLA0044](Middlewares/ST/STM32_USB_Host_Library/LICENSE.txt)。再分发时请核对相应组件的授权范围。
