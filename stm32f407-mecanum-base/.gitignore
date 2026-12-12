@@ -1,0 +1,11 @@
+# Keil build products
+/MDK-ARM/build/
+/MDK-ARM/*.lst
+
+# Per-user IDE and debugger files
+*.uvoptx
+*.uvguix
+*.uvguix.*
+/MDK-ARM/.vscode/
+/MDK-ARM/JLinkLog.txt
+/MDK-ARM/JLinkSettings.ini
