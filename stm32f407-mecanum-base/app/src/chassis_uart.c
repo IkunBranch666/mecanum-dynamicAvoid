@@ -1,3 +1,4 @@
+#include "permit.h"
 #include "chassis_uart.h"
 #include "battery.h"
 #include "chassis.h"
@@ -17,10 +18,8 @@ enum {
     FRAME_SYNC_FIRST = 0xAA,
     FRAME_SYNC_SECOND = 0x55,
     FRAME_END = 0x7D,
-    FRAME_VELOCITY_COMMAND = 0x50,
     FRAME_ESTOP_COMMAND = 0x51,
     FRAME_LEGACY_RESET_COMMAND = 0x6F,
-    FRAME_VELOCITY_SIZE = 11,
     FRAME_MIN_SIZE = 5,
     FRAME_MAX_SIZE = 30,
     FEEDBACK_SIZE = 36,
@@ -48,7 +47,7 @@ typedef struct {
     uint8_t byte;
 } ReceivePort;
 
-/* USART2 carries binary frames as well as legacy text commands. */
+/* USART2 accepts only binary frames in the permit lab. */
 static ReceivePort receive_ports[] = {
     {&huart2, true, 0},
     {&huart1, true, 0},
@@ -66,7 +65,7 @@ static const ReceivePort *text_owner;
 static uint16_t text_size;
 static bool text_from_primary;
 static volatile bool text_ready;
-static uint8_t feedback_frame[FEEDBACK_SIZE] = {
+static uint8_t feedback_frame[FEEDBACK_SIZE + PAD_TRAILER_SIZE] = {
     [0] = FRAME_SYNC_FIRST,
     [1] = FRAME_SYNC_SECOND,
     [FEEDBACK_SIZE - 1] = FRAME_END
@@ -91,11 +90,6 @@ void ChassisUart_StartAuxiliaryReceive(void)
         start_receive(&receive_ports[index]);
 }
 
-static int16_t read_big_endian_i16(const uint8_t *bytes)
-{
-    return (int16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
-}
-
 bool ChassisUart_TakeEmergencyStopRequest(void)
 {
     const uint32_t interrupt_state = __get_PRIMASK();
@@ -110,26 +104,32 @@ static void accept_binary_command(void)
 {
     if (binary_frame[3] == FRAME_ESTOP_COMMAND && binary_frame[2] == FRAME_MIN_SIZE)
     {
+        Permit_Revoke();
         emergency_stop_requested = true;
     }
-    else if (binary_frame[3] == FRAME_VELOCITY_COMMAND
-        && binary_frame[2] == FRAME_VELOCITY_SIZE)
+    else if (binary_frame[3] == PERMIT_TYPE && binary_frame[2] == PERMIT_SIZE)
     {
-        Chassis_SetSerialVelocity(read_big_endian_i16(&binary_frame[4]),
-                                  read_big_endian_i16(&binary_frame[6]),
-                                  read_big_endian_i16(&binary_frame[8]), true);
+        Permit_Receive(binary_frame);
     }
-    else if (binary_frame[3] == FRAME_LEGACY_RESET_COMMAND
-             && binary_frame[2] > FRAME_MIN_SIZE
-             && binary_frame[4] == 100U)
+    else
     {
-        /* Keep the chassis stop operation of the legacy reset frame. */
-        Chassis_SetTargetVelocity(0, 0, 0);
+        Permit_Revoke();
+        if (binary_frame[3] == FRAME_LEGACY_RESET_COMMAND
+            && binary_frame[2] > FRAME_MIN_SIZE && binary_frame[4] == 100U)
+            Chassis_SetTargetVelocity(0, 0, 0);
     }
 }
 
 static bool receive_binary_byte(uint8_t byte)
 {
+    static uint32_t last_byte_ms;
+    const uint32_t now = HAL_GetTick();
+    if (binary_size && now - last_byte_ms > 12U)
+    {
+        binary_size = 0U;
+        Permit_Revoke();
+    }
+    last_byte_ms = now;
     if (binary_size < 2U)
     {
         const uint8_t sync = binary_size == 0U ? FRAME_SYNC_FIRST : FRAME_SYNC_SECOND;
@@ -139,6 +139,7 @@ static bool receive_binary_byte(uint8_t byte)
             return true;
         }
 
+        Permit_Revoke();
         binary_size = (byte == FRAME_SYNC_FIRST) ? 1U : 0U;
         return binary_size != 0U;
     }
@@ -147,6 +148,7 @@ static bool receive_binary_byte(uint8_t byte)
     {
         if (byte < FRAME_MIN_SIZE || byte > FRAME_MAX_SIZE)
         {
+            Permit_Revoke();
             binary_size = (byte == FRAME_SYNC_FIRST) ? 1U : 0U;
             return binary_size != 0U;
         }
@@ -160,6 +162,8 @@ static bool receive_binary_byte(uint8_t byte)
     {
         if (byte == binary_checksum)
             accept_binary_command();
+        else
+            Permit_Revoke();
 
         binary_size = 0U;
         return true;
@@ -215,7 +219,9 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
             continue;
 
         const uint8_t byte = port->byte;
-        if (uart != &huart2 || !receive_binary_byte(byte))
+        if (uart == &huart2)
+            (void)receive_binary_byte(byte);
+        else
             receive_text_byte(port, byte);
 
         start_receive(port);
@@ -228,6 +234,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
     if (uart == &huart2)
     {
         binary_size = 0U;
+        Permit_Revoke();
         __HAL_UNLOCK(uart);
         HAL_UART_DMAStop(uart);
         ChassisUart_StartPrimaryReceive();
@@ -274,10 +281,8 @@ static void process_text_command(const char *command, bool from_primary)
             && left >= INT16_MIN && left <= INT16_MAX
             && yaw >= INT16_MIN && yaw <= INT16_MAX)
         {
-        {
             const ChassisVelocity speed = {(int16_t)forward, (int16_t)left, (int16_t)yaw};
             set_text_velocity(speed, from_primary);
-        }
         }
     }
     else
@@ -361,15 +366,21 @@ void ChassisUart_PublishFeedback(void)
     if (battery.valid)
         status |= FEEDBACK_BATTERY_VALID;
     feedback_frame[FEEDBACK_BATTERY_OFFSET] = battery.percent;
-    feedback_frame[FEEDBACK_STATUS_OFFSET] = status;
+    Permit_Issue(&feedback_frame[29], &feedback_frame[FEEDBACK_SIZE]);
+    feedback_frame[FEEDBACK_STATUS_OFFSET] = status | PERMIT_CAPABLE;
     unsigned int checksum = 0;
     for (unsigned int index = 0; index < FEEDBACK_CHECKSUM_OFFSET; ++index)
         checksum += feedback_frame[index];
     feedback_frame[FEEDBACK_CHECKSUM_OFFSET] = (uint8_t)checksum;
 
-    (void)HAL_UART_Transmit_DMA(&huart2, feedback_frame, sizeof(feedback_frame));
+    const uint16_t record_crc = Permit_Crc16(feedback_frame, sizeof(feedback_frame) - 2U);
+    feedback_frame[sizeof(feedback_frame) - 2U] = (uint8_t)(record_crc >> 8);
+    feedback_frame[sizeof(feedback_frame) - 1U] = (uint8_t)record_crc;
+    if (HAL_UART_Transmit_DMA(&huart2, feedback_frame, sizeof(feedback_frame)) != HAL_OK)
+        Permit_Revoke();
 }
 
+#ifndef C26_HOST_STUB
 int fputc(int character, FILE *stream)
 {
     (void)stream;
@@ -384,3 +395,5 @@ int fgetc(FILE *stream)
     uint8_t byte;
     return HAL_UART_Receive(&huart1, &byte, 1, 1) == HAL_OK ? byte : EOF;
 }
+
+#endif

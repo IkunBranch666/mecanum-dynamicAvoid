@@ -1,6 +1,6 @@
 # RK3588 麦轮底盘与雷达观察
 
-本目录是 C26 的 RK3588 端程序。底盘固件以 [stm32f407-mecanum-base](../stm32f407-mecanum-base) 为准。当前可在车体静止时查看雷达回波与各方向净距，也可以单独读取 STM32 回传。**当前配套固件没有手柄雷达拦截功能。** RViz 中的 STOP、HOLD 和侧向提示只供观察，不能代替急停。
+本分支用于静止核对 STM32 手柄方向、N10P 扫描与确认回执。请先阅读[专用固件及联调说明](direction_permit/README.md)。配套 [STM32 独立目标](../stm32f407-mecanum-base) 保持急停锁定且禁用电机 PWM。原来能行驶的主线固件不接收方向许可。两种固件都不能据此宣称已完成实车避障。
 
 ## 静止观察
 
@@ -18,7 +18,7 @@ bash passive/observe.sh --decision --view --seconds 120
 - [雷达外参](hardware/laser_extrinsics.yaml)记录了离地高度约 190 mm，其中 `base_link` 离地 60.36 mm。此高度根据外壳接缝估测，光学中心尚未精测。
 - 静态显示采用 37 cm × 29 cm 的预留车体轮廓。距离按回波到轮廓的最近水平距离计算。15 cm 和 30 cm 是显示分区，不能作为实车停车距离。盲区、扫描平面外及回波不足的区域都不能视为畅通。
 
-## 现有固件的串口与雷达联合观察
+## 主线原固件的串口与雷达联合观察
 
 手柄接收器仍插在 STM32 上。保持急停锁定，不用推杆。在 RK3588 桌面终端进入项目目录，执行下列命令。
 
@@ -28,7 +28,7 @@ bash passive/observe.sh --shadow --view --seconds 120
 
 - 顶部显示串口状态和电量，底部显示编码器测得的 vx、vy（mm/s）及 wz（mrad/s）。旧反馈帧没有手柄原始按键。静止时无法判断有没有按键，禁止把轮速当手柄意图。
 - 八个方向分别按车身经过的区域判断。`BLOCK` 表示按当前模型预计会拦截，`OPEN` 表示该方向本圈未见阻挡，`?` 表示数据不足。界面不具备执行刹车的能力。转动与混合方向另见终端。实际方向由操作人员决定。
-- `LOCKED` 来自 STM32 的急停标志。超过 200 ms 没收到有效串口反馈，显示 `NO-RX`，清空速度和电量。串口只以 `O_RDONLY` 打开。当前没有给 STM32 发送许可、速度、急停或解锁的路径。
+- `LOCKED` 来自 STM32 的急停标志。超过 200 ms 没收到有效串口反馈，显示 `NO-RX`，清空速度和电量。串口只以 `O_RDONLY` 打开。该只读入口没有给 STM32 发送许可、速度、急停或解锁的路径。
 - 连续三圈有效测距才恢复方向判断，雷达数据到采集时刻的年龄达到 240 ms 或测距覆盖不足时撤销判断。显示分区的 15 cm 和 30 cm 与方向算法的动态距离阈值不同。
 - 可在本命令末尾加 `--keys`，将焦点切回终端。W/S/A/D 选择前后左右，Q/E/Z/C 选择斜向，J/L 检查旋转，M 检查混合输入。每次按键后保留所选方向，空格回中。`BLOCK` 后障碍移走会显示 `RECENTER`，需要按空格再选方向。`FOLLOW` 仅代表模拟放行，键盘不控制车轮。
 - 确认完成后程序自动退出，或在终端按 Ctrl+C。`.run/observe_*/summary.json` 中的 `check_ok` 只描述雷达与显示，`joint_ok` 还要求锁定反馈新鲜、无坏帧、至少十圈且至少八成扫描能同时获得有效方向判断及轮速。`joint_ok` 不能验证真车制动。逐圈结果见同目录 `ranges.jsonl`。
@@ -62,7 +62,7 @@ install -D -m 755 "$work/build/lslidar_driver_node" .runtime/n10p/lslidar_driver
 | [hardware/camera.launch.py](hardware/camera.launch.py) | 默认关闭。支持普通 USB 免驱相机及 Astra Pro，分别依赖 OpenCV 与 cv_bridge，或 astra_camera。 |
 | [hardware/laser_tf.launch.py](hardware/laser_tf.launch.py) | 在没有车体模型发布 TF 时，单独发布雷达静态变换。 |
 | [scripts/run_yolo.sh](scripts/run_yolo.sh) | 调用已有 `lidar_ws` 中的 `yoyo` 检测节点，依赖对应 RKNN 权重、运行库和 RGA。 |
-| [direction_permit/](direction_permit/) | 方向几何计算供只读观察使用，许可协议编码未接入实车串口。 |
+| [direction_permit/](direction_permit/) | 方向几何、协议和独立的锁定回执入口。主线被动观察脚本保持只读。 |
 
 串口桥的 `enable_motion` 默认值为 `false`。保留了原板端显式开启控制时的速度通道。这个通道与方向许可模块相互独立，当前不会经过雷达判断。请保持默认只读设置。
 

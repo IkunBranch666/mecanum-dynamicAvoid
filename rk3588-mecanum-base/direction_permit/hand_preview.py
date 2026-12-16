@@ -1,0 +1,185 @@
+"""Stationary hand diagnostics for the dedicated, locked NO_PWM firmware only."""
+import argparse
+from binascii import crc_hqx
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import tempfile
+import time
+
+from .bench import BenchLink, NO_PAD, CONFLICT, CENTER
+
+DIRECTIONS = ('前', '右前', '右', '右后', '后', '左后', '左', '左前', '原地旋转', '混合方向')
+SPECIAL = {NO_PAD: '未收到有效手柄输入', CONFLICT: '双通道冲突', CENTER: '回中'}
+
+
+def monotonic_ms():
+    return time.monotonic_ns() / 1.e6
+
+
+class Preview:
+    """The only writable path accepts a freshly encoded direction bitmap."""
+    def __init__(self, fd, exchange=False):
+        self.fd = fd
+        self.exchange = exchange
+        self.link = BenchLink()
+        self.sent = self.acks = self.scans = self.vetoes = self.usable = 0
+        self.last_ack = None
+        self.last_reason = 'waiting'
+        self.local = None
+        self.last_scan = None
+
+    def poll(self, clock=monotonic_ms):
+        if select.select([self.fd], [], [], 0)[0]:
+            chunk = os.read(self.fd, 4096)
+            if not chunk:
+                raise ConnectionError('串口已断开')
+            now = clock()
+            self.link.feed(chunk, now)
+            if self.link.confirmed(now) and self.link.last.seq != self.last_ack:
+                self.last_ack = self.link.last.seq
+                self.acks += 1
+
+    def scan(self, msg, now, ros_ns, sources, clock=monotonic_ms):
+        self.scans += 1
+        d = self.link.scan(msg, now, ros_ns, sources)
+        self.last_reason = d.reason
+        self.local = d.mask if d.reason == 'ok' else None
+        self.usable += int(self.local is not None)
+        self.last_scan = now
+        if not self.exchange or not d.packet:
+            return
+        b = d.packet
+        # No arbitrary serial command API. Never retry a partial/delayed packet.
+        if (len(b) != 15 or b[:5] != b'\xaa\x55\x0f\x52\x01'
+                or b[5] > 15 or int.from_bytes(b[8:10], 'big') != d.sequence
+                or int.from_bytes(b[10:12], 'big') != ((0x8000 | d.mask) if d.reason == 'ok' else 0)
+                or d.mask & ~0x03ff or crc_hqx(b[:12], 0xffff) != int.from_bytes(b[12:14], 'big')
+                or sum(b[:14]) & 255 != b[14]):
+            raise ValueError('方向许可包校验失败')
+        current = clock()
+        if (not self.link.fresh(current) or not 0 <= current-now < 15
+                or select.select([self.fd], [], [], 0)[0]):
+            self.link.reset()
+            self.last_reason = 'late_or_pending_feedback'
+            return
+        if os.write(self.fd, b) != len(b):
+            raise ConnectionError('许可包未完整写出，结束本轮')
+        self.link.record_send(d, current)
+        self.sent += 1
+        self.vetoes += int(d.reason != 'ok')
+
+    def describe(self, now):
+        f = self.link.fresh(now)
+        if not f:
+            return '等专用锁定反馈，未识别到 NO_PWM 固件或反馈中断'
+        label = SPECIAL[f.code] if f.code in SPECIAL else DIRECTIONS[f.code]
+        text = f'急停锁定  电量 {f.battery}%  手柄 {label}'
+        if f.channel and f.code != CENTER:
+            text += f' (ID {f.channel})'
+        if self.last_scan is None or now-self.last_scan >= 160 or self.local is None:
+            return text+'  暂无有效扫描'
+        if self.exchange:
+            if not self.link.confirmed(now):
+                return text+'  等 STM32 确认'
+            text += f'  STM32 已确认 #{f.seq}'
+            mask = f.mask
+        else:
+            text += '  本地预览'
+            mask = self.local
+        if f.code < 10:
+            text += '  本方向未见阻挡' if mask & (1 << f.code) else '  本方向受阻'
+        return text
+
+
+def subscribe(node, preview, topic='/scan'):
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import LaserScan
+
+    def accept(msg):
+        preview.poll()
+        count = node.count_publishers(topic)
+        now = monotonic_ms()
+        preview.scan(msg, now, node.get_clock().now().nanoseconds, count)
+
+    return node.create_subscription(LaserScan, topic, accept, qos_profile_sensor_data)
+
+
+def main():
+    ap = argparse.ArgumentParser(description='专用 NO_PWM 固件静止联调，默认只读')
+    ap.add_argument('--seconds', type=int, default=20, choices=range(5, 121), metavar='5..120')
+    ap.add_argument('--exchange-locked', action='store_true',
+                    help='仅向持续急停锁定的 NP 实验固件返回方向位图，禁止真车运动')
+    opt = ap.parse_args()
+    if os.environ.get('C26_PREVIEW_DOMAIN') != '96' or os.environ.get('ROS_DOMAIN_ID') != '96':
+        ap.error('请使用 bash hand_preview.sh')
+    import rclpy
+    from hardware.rf4_uart import serial_port, DEFAULT_PORT
+    from passive.lidar_runtime import ROOT, start_lidar, thermal, on_stop
+    out = Path(tempfile.mkdtemp(dir=ROOT/'.run', prefix='hand_'))
+    stats = dict(exchange=opt.exchange_locked, temperatures_c=[])
+    print('静止观察，电机 PWM 禁用。', '仅回传方向位图' if opt.exchange_locked else '串口只读', out, flush=True)
+    with ExitStack() as stack:
+        stats['temperatures_c'].append(thermal()[0])
+        rclpy.init(args=[])
+        stack.callback(rclpy.try_shutdown)
+        signal.signal(signal.SIGTERM, on_stop)
+        signal.signal(signal.SIGINT, on_stop)
+        node = rclpy.create_node('c26_locked_preview')
+        stack.callback(node.destroy_node)
+        fd = stack.enter_context(serial_port(DEFAULT_PORT, writable=opt.exchange_locked))
+        preview = Preview(fd)
+        subscribe(node, preview)
+        def check_nodes():
+            if node.count_publishers('/cmd_vel') or node.count_subscribers('/cmd_vel'):
+                raise RuntimeError('发现运动节点，停止联调')
+        try:
+            start = time.monotonic()
+            while time.monotonic()-start < 1.2:
+                preview.poll()
+                rclpy.spin_once(node, timeout_sec=.005)
+            check_nodes()
+            if node.count_publishers('/scan'):
+                raise RuntimeError('发现已有扫描源，请勿重复启动')
+            if not preview.link.fresh(monotonic_ms()) or preview.link.streak < 3:
+                raise RuntimeError('未识别专用锁定固件。保留原固件时请用 passive/observe.sh --shadow')
+            driver = start_lidar(stack, out)
+            preview.exchange = opt.exchange_locked
+            begin = next_check = next_print = time.monotonic()
+            while time.monotonic()-begin < opt.seconds:
+                preview.poll()
+                rclpy.spin_once(node, timeout_sec=.005)
+                now = time.monotonic()
+                if driver.poll() is not None:
+                    raise RuntimeError('雷达驱动退出')
+                if now >= next_check:
+                    check_nodes()
+                    if node.count_publishers('/scan') > 1:
+                        raise RuntimeError('扫描源不唯一')
+                    temp, _ = thermal()
+                    stats['temperatures_c'].append(temp)
+                    next_check = now+.5
+                if now >= next_print:
+                    print(f'{temp:.1f} °C  '+preview.describe(monotonic_ms()), flush=True)
+                    next_print = now+.22
+            if (not preview.usable or not preview.link.fresh(monotonic_ms())
+                    or opt.exchange_locked and not preview.acks):
+                raise RuntimeError('本轮没有可核对的扫描或确认')
+        finally:
+            stats.update(valid=preview.link.valid, invalid=preview.link.invalid, gaps=preview.link.breaks,
+                         scans=preview.scans, usable=preview.usable, bitmap_tx=preview.sent, invalidations=preview.vetoes,
+                         acknowledgements=preview.acks, last_reason=preview.last_reason)
+            (out/'summary.json').write_text(json.dumps(stats, indent=2)+'\n')
+            print('有效反馈', preview.link.valid, '发送位图', preview.sent, '确认', preview.acks, flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(str(exc))

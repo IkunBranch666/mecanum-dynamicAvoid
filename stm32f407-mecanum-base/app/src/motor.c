@@ -41,6 +41,8 @@ void Motor_Init(void)
     for (unsigned int motor = 0; motor < MOTOR_COUNT; ++motor)
         HAL_TIM_Encoder_Start(encoder_timers[motor], TIM_CHANNEL_ALL);
 
+    /* This copy never starts a motor PWM channel on the target. */
+#if defined(C26_MOCK_TIMERS) && defined(C26_HOST_STUB) && !defined(__arm__) && !defined(__CC_ARM)
     HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
     HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
     HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
@@ -49,6 +51,7 @@ void Motor_Init(void)
     HAL_TIM_PWM_Start(&htim9, TIM_CHANNEL_2);
     HAL_TIM_PWM_Start(&htim12, TIM_CHANNEL_1);
     HAL_TIM_PWM_Start(&htim12, TIM_CHANNEL_2);
+#endif
 }
 
 int16_t Motor_ReadEncoderTicks(MotorId motor)
@@ -89,6 +92,9 @@ int16_t Motor_UpdateSpeedPid(MotorId motor, float target, float measured)
 
 void Motor_SetPwm(MotorId motor, int16_t pwm)
 {
+#if !defined(C26_MOCK_TIMERS) || !defined(C26_HOST_STUB) || defined(__arm__) || defined(__CC_ARM)
+    pwm = 0; /* second independent bench inhibit */
+#endif
     const MotorChannels *channels = &pwm_channels[motor];
     if (pwm > MOTOR_PWM_LIMIT)
         pwm = MOTOR_PWM_LIMIT;

@@ -1,3 +1,4 @@
+#include "permit.h"
 #include "gamepad.h"
 #include "chassis.h"
 #include "main.h"
@@ -13,7 +14,7 @@
 #include <string.h>
 
 #define DPAD_SPEED_MM_S 350
-#define GAMEPAD_INPUT_TIMEOUT_MS 200U
+#define GAMEPAD_INPUT_TIMEOUT_MS PAD_RX_TIMEOUT_MS
 #define GAMEPAD_REPORT_SIZE 7U
 #define CONTROL_BUTTON_START 0x20U
 #define HAT_MASK 0x0FU
@@ -85,6 +86,7 @@ static bool legacy_hat_is_valid(uint8_t buttons)
 static void latch_emergency_stop(void)
 {
     Chassis_LatchEmergencyStop();
+    Permit_ClearPad();
     drive_report_id = 0U;
     centered_reports = 0U;
     supervised_channel = 0U;
@@ -329,11 +331,18 @@ static ArmResult process_motion_gesture(uint8_t channel, uint8_t mask, bool cent
     arm_gesture = (ArmGesture){0};
     if (locked)
     {
+        /* Physical bench firmware stays latched, even on the arm gesture.
+         * Only native test builds exercise the hand-only control path. */
+#if !defined(C26_HOST_STUB) || defined(__arm__) || defined(__CC_ARM)
+        return ARM_NO_CHANGE;
+#else
+        Permit_ClearPad();
         supervised_channel = channel;
         last_supervised_report = pending_tick;
         drive_enabled = true;
         Chassis_ReleaseEmergencyStop();
         return ARM_HAND_CONTROL;
+#endif
     }
     return Chassis_AllowSerialControl() ? ARM_SERIAL_CONTROL : ARM_SERIAL_NEEDS_IDLE;
 }
@@ -399,6 +408,10 @@ void Gamepad_Process(void)
         const bool centered = !moving && stick_offset(pending_report[2]) == 0
             && pending_report[5] == HAT_CENTERED;
         arm_result = process_motion_gesture(channel, mask, centered);
+        if (emergency_buttons_down == 0U && (supervised_channel == 0U || supervised_channel == channel)) {
+            const ChassisVelocity request = {(int16_t)vx, (int16_t)vy, (int16_t)wz};
+            Permit_ReportPad(channel, request, pending_tick);
+        }
     }
     const bool control_allowed = valid_legacy && supervised_channel == channel;
 #else
@@ -412,6 +425,12 @@ void Gamepad_Process(void)
             centered_reports |= mask;
             if (drive_report_id == channel)
                 stop_drive();
+#if RF4_BOARD_F4C26
+            /* Only a recent, supervised neutral HID report may re-arm the veto. */
+            if (drive_enabled && pending_report[5] == HAT_CENTERED
+                && pending_report[6] == 0U && stick_offset(pending_report[2]) == 0)
+                Permit_OnNeutral(pending_tick);
+#endif
         }
         else if (drive_enabled && (centered_reports & mask) != 0U)
         {
@@ -434,6 +453,6 @@ void Gamepad_Process(void)
     else if (arm_result == ARM_SERIAL_CONTROL)
         printf("\r\n[STOP] Serial armed\r\n");
     else if (arm_result == ARM_SERIAL_NEEDS_IDLE)
-        printf("\r\n[STOP] Serial inhibited: confirm idle on USART2\r\n");
+        printf("\r\n[STOP] Serial motion disabled in permit lab\r\n");
 #endif
 }

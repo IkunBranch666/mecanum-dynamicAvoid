@@ -1,3 +1,4 @@
+#include "permit.h"
 #include "chassis.h"
 #include "FreeRTOS.h"
 #include "gamepad.h"
@@ -23,7 +24,9 @@
 #define MAX_LEFT_MM_S 1200
 #define MAX_YAW_MRAD_S 6280
 
-#define SERIAL_ARM_WINDOW_MS 15000U
+#if !RF4_BOARD_F4C26
+#error This lab requires the F4C26 board configuration
+#endif
 
 #if RF4_BOARD_F4C26
 static volatile ChassisMotionState motion_state = CHASSIS_MOTION_LOCKED;
@@ -33,12 +36,6 @@ static volatile ChassisMotionState motion_state = CHASSIS_MOTION_SERIAL_ALLOWED;
 
 static volatile ChassisVelocity target_velocity;
 static volatile ChassisVelocity measured_velocity;
-static uint32_t last_serial_command_ms;
-static bool serial_velocity_active;
-static volatile bool serial_timed_out;
-static uint32_t serial_idle_at;
-static bool serial_idle_seen;
-
 static int16_t limit_speed(int16_t speed, int16_t limit)
 {
     if (speed > limit)
@@ -57,20 +54,6 @@ static bool velocity_is_zero(ChassisVelocity velocity)
 static void clear_target(void)
 {
     target_velocity = (ChassisVelocity){0, 0, 0};
-    serial_velocity_active = false;
-}
-
-static void check_serial_timeout(uint32_t now)
-{
-    if (serial_velocity_active && now - last_serial_command_ms >= CHASSIS_SERIAL_TIMEOUT_MS)
-    {
-        clear_target();
-        serial_timed_out = true;
-#if RF4_BOARD_F4C26
-        motion_state = CHASSIS_MOTION_HAND_ONLY;
-        serial_idle_seen = false;
-#endif
-    }
 }
 
 ChassisMotionState Chassis_GetMotionState(void)
@@ -84,7 +67,7 @@ void Chassis_LatchEmergencyStop(void)
     __disable_irq();
     motion_state = CHASSIS_MOTION_LOCKED;
     clear_target();
-    serial_idle_seen = false;
+    Permit_Revoke();
     __set_PRIMASK(interrupt_state);
 }
 
@@ -95,8 +78,7 @@ void Chassis_ReleaseEmergencyStop(void)
     if (motion_state == CHASSIS_MOTION_LOCKED)
     {
         clear_target();
-        serial_idle_seen = false;
-        serial_timed_out = false;
+        Permit_Revoke();
         motion_state = CHASSIS_MOTION_HAND_ONLY;
     }
     __set_PRIMASK(interrupt_state);
@@ -104,20 +86,7 @@ void Chassis_ReleaseEmergencyStop(void)
 
 bool Chassis_AllowSerialControl(void)
 {
-    const uint32_t interrupt_state = __get_PRIMASK();
-    __disable_irq();
-    const uint32_t idle_age = HAL_GetTick() - serial_idle_at;
-    const bool allowed = motion_state == CHASSIS_MOTION_HAND_ONLY && serial_idle_seen
-        && idle_age >= CHASSIS_SERIAL_TIMEOUT_MS && idle_age < SERIAL_ARM_WINDOW_MS
-        && velocity_is_zero(target_velocity) && !Gamepad_HasDriveControl();
-    if (allowed)
-    {
-        serial_idle_seen = false;
-        serial_timed_out = false;
-        motion_state = CHASSIS_MOTION_SERIAL_ALLOWED;
-    }
-    __set_PRIMASK(interrupt_state);
-    return allowed;
+    return false; /* No serial motion mode in this build. */
 }
 
 void Chassis_SetTargetVelocity(int16_t forward_mm_s, int16_t left_mm_s, int16_t yaw_mrad_s)
@@ -127,16 +96,7 @@ void Chassis_SetTargetVelocity(int16_t forward_mm_s, int16_t left_mm_s, int16_t 
     __disable_irq();
     if (motion_state != CHASSIS_MOTION_LOCKED)
     {
-#if RF4_BOARD_F4C26
-        if (!velocity_is_zero(command))
-        {
-            /* Hand control takes over and requires explicit re-arming of the host. */
-            motion_state = CHASSIS_MOTION_HAND_ONLY;
-            serial_idle_seen = false;
-        }
-#endif
         target_velocity = command;
-        serial_velocity_active = false;
     }
     __set_PRIMASK(interrupt_state);
 }
@@ -144,37 +104,16 @@ void Chassis_SetTargetVelocity(int16_t forward_mm_s, int16_t left_mm_s, int16_t 
 void Chassis_SetSerialVelocity(int16_t forward_mm_s, int16_t left_mm_s, int16_t yaw_mrad_s,
                                bool from_primary)
 {
-    const ChassisVelocity command = {forward_mm_s, left_mm_s, yaw_mrad_s};
-    const bool stopped = velocity_is_zero(command);
-    const uint32_t interrupt_state = __get_PRIMASK();
-    __disable_irq();
-    const uint32_t now = HAL_GetTick();
-    check_serial_timeout(now);
-
-    if (motion_state == CHASSIS_MOTION_HAND_ONLY)
-    {
-        /* Zero on USART2 confirms the host is idle. Any further nonzero packet invalidates it. */
-        if (!stopped)
-            serial_idle_seen = false;
-        else if (from_primary)
-        {
-            serial_idle_at = now;
-            serial_idle_seen = true;
-        }
-    }
-    else if (motion_state == CHASSIS_MOTION_SERIAL_ALLOWED && !Gamepad_HasDriveControl())
-    {
-        target_velocity = command;
-        serial_velocity_active = !stopped;
-        last_serial_command_ms = now;
-        serial_timed_out = false;
-    }
-    __set_PRIMASK(interrupt_state);
+    /* Legacy input cannot create or arm a velocity target. */
+    (void)forward_mm_s;
+    (void)left_mm_s;
+    (void)yaw_mrad_s;
+    (void)from_primary;
 }
 
 bool Chassis_SerialTimedOut(void)
 {
-    return serial_timed_out;
+    return false;
 }
 
 ChassisVelocity Chassis_GetMeasuredVelocity(void)
@@ -188,12 +127,6 @@ ChassisVelocity Chassis_GetMeasuredVelocity(void)
 void Chassis_ControlTick(void)
 {
     Gamepad_CheckTimeout();
-
-    const uint32_t interrupt_state = __get_PRIMASK();
-    __disable_irq();
-    check_serial_timeout(HAL_GetTick());
-    const ChassisVelocity command = target_velocity;
-    __set_PRIMASK(interrupt_state);
 
     const double wheel_a = -(Motor_ReadEncoderTicks(MOTOR_A) * ENCODER_SPEED_PER_COUNT);
     const double wheel_b = Motor_ReadEncoderTicks(MOTOR_B) * ENCODER_SPEED_PER_COUNT;
@@ -209,7 +142,13 @@ void Chassis_ControlTick(void)
     measured_velocity = velocity;
     taskEXIT_CRITICAL();
 
-    if (motion_state == CHASSIS_MOTION_LOCKED || velocity_is_zero(command) || CHASSIS_STOP_ASSERTED())
+    const uint32_t interrupt_state = __get_PRIMASK();
+    __disable_irq();
+    const ChassisVelocity command = target_velocity;
+    const bool follow = Permit_Allow(command);
+    __set_PRIMASK(interrupt_state);
+    if (!follow || motion_state != CHASSIS_MOTION_HAND_ONLY
+        || velocity_is_zero(command) || CHASSIS_STOP_ASSERTED())
     {
         Motor_StopAll();
         return;
