@@ -39,7 +39,11 @@ def start_lidar(stack, out):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind(('',port))
     from ament_index_python.packages import get_package_prefix
-    exe = Path(get_package_prefix('lslidar_driver'))/'lib/lslidar_driver/lslidar_driver_node'
+    # A private build fixes the N10P zero-angle seam without replacing lidar_ws.
+    exe = ROOT/'.runtime/n10p/lslidar_driver_node'
+    if not exe.is_file():
+        exe = Path(get_package_prefix('lslidar_driver'))/'lib/lslidar_driver/lslidar_driver_node'
+    print('雷达驱动', exe, flush=True)
     config = ROOT/'config/lsn10p_net.yaml'
     log = stack.enter_context((out/'lidar.log').open('w'))
     proc = subprocess.Popen([str(exe),'--ros-args','-r','__node:=lslidar_driver_node',

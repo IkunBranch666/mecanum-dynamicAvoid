@@ -55,3 +55,20 @@ def visible(tick,ranges,angles,mount):
     if nearest>RADIUS+horizon(.256*math.sqrt(2)):
         mask |= 1<<9
     return Permit(tick,mask,True),xy
+
+def scan_mask(stamp, ranges, angle_min, angle_step, mount):
+    """Shared validation and geometry. This routine never creates a UART frame."""
+    try:
+        r = np.asarray(ranges, dtype=float)
+        if (r.ndim != 1 or not 144 <= len(r) <= 4096 or not math.isfinite(angle_min)
+                or not math.isfinite(angle_step) or abs(abs(angle_step)*len(r)-math.tau) > .06
+                or len(mount) != 3 or not all(math.isfinite(m) for m in mount)
+                or np.any((r > 0) & (r < .20))):
+            return None, 'bad_geometry_or_near_return'
+        angles = angle_min + np.arange(len(r))*angle_step
+        p, _ = visible(stamp, r, angles, mount)
+    except (ValueError, TypeError, OverflowError, FloatingPointError):
+        return None, 'bad_scan'
+    if not p.valid:
+        return None, 'coverage'
+    return int(p.mask), 'ok'

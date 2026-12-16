@@ -18,17 +18,51 @@ bash passive/observe.sh --decision --view --seconds 120
 - [雷达外参](hardware/laser_extrinsics.yaml)记录了离地高度约 190 mm，其中 `base_link` 离地 60.36 mm。此高度根据外壳接缝估测，光学中心尚未精测。
 - 静态显示采用 37 cm × 29 cm 的预留车体轮廓。距离按回波到轮廓的最近水平距离计算。15 cm 和 30 cm 是显示分区，不能作为实车停车距离。盲区、扫描平面外及回波不足的区域都不能视为畅通。
 
+## 现有固件的串口与雷达联合观察
+
+手柄接收器仍插在 STM32 上。保持急停锁定，不用推杆。在 RK3588 桌面终端进入项目目录，执行下列命令。
+
+```bash
+bash passive/observe.sh --shadow --view --seconds 120
+```
+
+- 顶部显示串口状态和电量，底部显示编码器测得的 vx、vy（mm/s）及 wz（mrad/s）。旧反馈帧没有手柄原始按键。静止时无法判断有没有按键，禁止把轮速当手柄意图。
+- 八个方向分别按车身经过的区域判断。`BLOCK` 表示按当前模型预计会拦截，`OPEN` 表示该方向本圈未见阻挡，`?` 表示数据不足。界面不具备执行刹车的能力。转动与混合方向另见终端。实际方向由操作人员决定。
+- `LOCKED` 来自 STM32 的急停标志。超过 200 ms 没收到有效串口反馈，显示 `NO-RX`，清空速度和电量。串口只以 `O_RDONLY` 打开。当前没有给 STM32 发送许可、速度、急停或解锁的路径。
+- 连续三圈有效测距才恢复方向判断，雷达数据到采集时刻的年龄达到 240 ms 或测距覆盖不足时撤销判断。显示分区的 15 cm 和 30 cm 与方向算法的动态距离阈值不同。
+- 可在本命令末尾加 `--keys`，将焦点切回终端。W/S/A/D 选择前后左右，Q/E/Z/C 选择斜向，J/L 检查旋转，M 检查混合输入。每次按键后保留所选方向，空格回中。`BLOCK` 后障碍移走会显示 `RECENTER`，需要按空格再选方向。`FOLLOW` 仅代表模拟放行，键盘不控制车轮。
+- 确认完成后程序自动退出，或在终端按 Ctrl+C。`.run/observe_*/summary.json` 中的 `check_ok` 只描述雷达与显示，`joint_ok` 还要求锁定反馈新鲜、无坏帧、至少十圈且至少八成扫描能同时获得有效方向判断及轮速。`joint_ok` 不能验证真车制动。逐圈结果见同目录 `ranges.jsonl`。
+
+### N10P 驱动副本
+
+[驱动修补文件](patches/lslidar-n10p.patch)适用于本机 `lslidar_driver` 1.2.0 的单圈 N10_P 分支。原驱动在接近 0° 时可能把点写到数组末尾之外，解包跳过无效数据时还会提前释放属于调用者的缓冲区。修补版同时保护一圈数据与计数的交接，避免将不完整网络包当成有效整包。原驱动使用 GPL-3.0-or-later，补丁沿用原许可。
+
+观察程序优先使用 `.runtime/n10p/lslidar_driver_node`。如果没有项目私有副本，则使用 ROS 工作区内的驱动。确认安装路径请看启动时打印的“雷达驱动”。可通过以下方式在独立目录编译，保留原 `lidar_ws`。源文件哈希不匹配时需先核对上游版本。只复制补丁和源码，不在 Git 中保存可执行文件。
+
+```bash
+set -e
+source /opt/ros/jazzy/setup.bash
+source "$HOME/Desktop/lidar_ws/install/local_setup.bash"
+work="$(mktemp -d)"
+cp -a "$HOME/Desktop/lidar_ws/src/lslidar_driver" "$work/src"
+echo "7aee622624140f25b354f5780146bfc20b74ed13dd56abe65b17909efa962f44  $work/src/src/lslidar_driver.cc" | sha256sum -c -
+patch --batch --forward -d "$work/src" -p1 < patches/lslidar-n10p.patch
+cmake -S "$work/src" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" -DPython3_EXECUTABLE=/usr/bin/python3
+cmake --build "$work/build" --parallel 1 --target lslidar_driver_node
+install -D -m 755 "$work/build/lslidar_driver_node" .runtime/n10p/lslidar_driver_node
+```
+
 ## 程序入口
 
 | 路径 | 用途 |
 | --- | --- |
 | [hardware/rf4_ros_bridge.py](hardware/rf4_ros_bridge.py) | ROS 2 串口桥。默认只读，使用 115200 8N1。发布 `/odom_raw` 和有效样本对应的 `/imu/data_raw`。 |
 | [hardware/rf4_uart.py](hardware/rf4_uart.py) | 36 字节反馈帧解析、串口独占、指令封装与急停确认。保留板端通信逻辑，移除了手动试车命令行。 |
-| [passive/observe.py](passive/observe.py) | 驱动管理、静态 TF、雷达、近距判断与 RViz 显示。该入口不打开底盘串口。 |
+| [passive/observe.py](passive/observe.py) | 驱动管理、静态 TF、雷达、近距判断与 RViz 显示。默认不打开底盘串口，使用 --shadow 或 --keys 时只读。 |
 | [hardware/camera.launch.py](hardware/camera.launch.py) | 默认关闭。支持普通 USB 免驱相机及 Astra Pro，分别依赖 OpenCV 与 cv_bridge，或 astra_camera。 |
 | [hardware/laser_tf.launch.py](hardware/laser_tf.launch.py) | 在没有车体模型发布 TF 时，单独发布雷达静态变换。 |
 | [scripts/run_yolo.sh](scripts/run_yolo.sh) | 调用已有 `lidar_ws` 中的 `yoyo` 检测节点，依赖对应 RKNN 权重、运行库和 RGA。 |
-| [direction_permit/](direction_permit/) | 方向许可计算和协议编解码，仅处理内存数据，尚未接入实车串口。 |
+| [direction_permit/](direction_permit/) | 方向几何计算供只读观察使用，许可协议编码未接入实车串口。 |
 
 串口桥的 `enable_motion` 默认值为 `false`。保留了原板端显式开启控制时的速度通道。这个通道与方向许可模块相互独立，当前不会经过雷达判断。请保持默认只读设置。
 

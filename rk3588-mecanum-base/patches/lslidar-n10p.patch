@@ -1,0 +1,84 @@
+--- a/src/lslidar_driver.cc
++++ b/src/lslidar_driver.cc
+@@ -724,5 +724,5 @@
+ 		if (invalidValue <= 1)
+ 		{
+-			delete packet_bytes;
++			// Borrowed packet: polling() owns the buffer.
+ 			return;
+ 		}
+@@ -795,10 +795,4 @@
+ 				idx++;
+ 			}
+-		}
+-		packet_bytes = {0x00};
+-		if (packet_bytes)
+-		{
+-			packet_bytes = NULL;
+-			delete packet_bytes;
+ 		}
+ 	}
+@@ -868,5 +862,5 @@
+ 		if (invalidValue <= 1)
+ 		{
+-			delete packet_bytes;
++			// Borrowed packet: polling() owns the buffer.
+ 			return;
+ 		}
+@@ -908,4 +902,6 @@
+ 			{
+ 				last_degree = scan_points_[idx].degree;
++				// Same lock order as pubScanThread -> getScan; publish count and data together.
++				boost::unique_lock<boost::mutex> publication(pubscan_mutex_);
+ 				count_num = idx;
+ 				idx = 0;
+@@ -943,7 +939,7 @@
+ 				}
+ 				pre_time_ = time_;
++				time_ = get_clock()->now();
+ 				lock.unlock();
+ 				pubscan_cond_.notify_one();
+-				time_ = get_clock()->now();
+ 			}
+ 			else
+@@ -953,10 +949,4 @@
+ 			}
+ 		}
+-		packet_bytes = {0x00};
+-		if (packet_bytes)
+-		{
+-			packet_bytes = NULL;
+-			delete packet_bytes;
+-		}
+ 	}
+ 
+@@ -979,6 +969,9 @@
+ 				{
+ 					auto scan = sensor_msgs::msg::LaserScan::UniquePtr(new sensor_msgs::msg::LaserScan());
+-					////int scan_num = count_num * 2;
+-					int scan_num = count_num ;
++					const int scan_num = count_num;
++					if (scan_num <= 0 || scan_num > 3000) {
++						wait_for_wake = true;
++						continue;
++					}
+ 
+ 					std::vector<ScanPoint> points;
+@@ -1016,5 +1009,7 @@
+ 					for (int i = 0; i < count_num; i++)
+ 					{
+-						int point_idx = round((360 - points[i].degree) * count_num / 360);
++						// Rounding near the 360-degree seam can produce scan_num (one past the end).
++						const int raw = static_cast<int>(std::lround((360.0 - points[i].degree) * scan_num / 360.0));
++						const int point_idx = (raw % scan_num + scan_num) % scan_num;
+ 						if (points[i].range == 0.0)
+ 						{
+@@ -1283,4 +1278,8 @@
+ 				// keep reading until full packet received
+ 				len = msop_input_->getPacket(packet);
++				// Do not treat a timeout or a partial network packet as a fresh N10P scan.
++				if (lidar_name == "N10_P" && dump_file.empty() &&
++				    len != 108 && !(len == 107 && packet->data[0] == 0x5a))
++					continue;
+ 				if (packet->data[0] == 0x5a)
+ 				{

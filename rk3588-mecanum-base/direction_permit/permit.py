@@ -4,8 +4,7 @@ from dataclasses import dataclass
 from binascii import crc_hqx
 import math
 import struct
-import numpy as np
-from .geometry import visible
+from .geometry import scan_mask
 
 CAPABILITY = 0x20
 VALID = 0x8000
@@ -109,19 +108,9 @@ class PermitEncoder:
         ref = next((f for f in reversed(self.recent) if f.received_ms <= stamp_ms), None)
         if ref is None or stamp_ms - ref.received_ms > 50 or now_ms-ref.received_ms >= 220:
             return veto('missing_anchor')
-        try:
-            r = np.asarray(ranges, dtype=float)
-            if (r.ndim != 1 or not 144 <= len(r) <= 4096 or not math.isfinite(angle_min)
-                    or not math.isfinite(angle_step) or abs(abs(angle_step)*len(r)-math.tau) > .06
-                    or len(mount) != 3 or not all(math.isfinite(m) for m in mount)
-                    or np.any((r > 0) & (r < .20))):
-                return veto('bad_geometry_or_near_return')
-            angles = angle_min + np.arange(len(r))*angle_step
-            p, _ = visible(stamp_ms, r, angles, mount)
-        except (ValueError, TypeError, OverflowError, FloatingPointError):
-            return veto('bad_scan')
-        if not p.valid:
-            return veto('coverage')
+        mask, reason = scan_mask(stamp_ms, ranges, angle_min, angle_step, mount)
+        if mask is None:
+            return veto(reason)
         while self.recent and self.recent[0].received_ms <= ref.received_ms:
             self.recent.popleft()
-        return Decision(_encode(ref.token, self.seq, p.mask, True), 'ok', p.mask, self.seq)
+        return Decision(_encode(ref.token, self.seq, mask, True), 'ok', mask, self.seq)

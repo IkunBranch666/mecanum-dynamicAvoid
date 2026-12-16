@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C26 parked lidar viewer. Only Ethernet LaserScan input and RViz display data."""
+"""C26 parked viewer. Optional RX-only wheel telemetry and local key preview."""
 import argparse
 from contextlib import ExitStack
 from collections import Counter
@@ -96,7 +96,7 @@ def component(stack, out, package, name, args):
     return process
 
 
-def annotations(stamp, reading, decision=None):
+def annotations(stamp, reading, decision=None, shadow=None):
     markers=[]
     def add(kind, rgb):
         m=Marker()
@@ -155,6 +155,54 @@ def annotations(stamp, reading, decision=None):
             m.text=label.replace(' ','-')
             m.pose.position=Point(x=x,y=y,z=.43)
             m.scale.z=size
+
+        if shadow is not None:
+            # The compass shows a single, consistent swept-body criterion.
+            # It is deliberately separate from the older distance-only hints.
+            pale=(.87,.94,1.)
+            muted=(.75,.79,.86)
+            red=(1.,.32,.26)
+            green=(.33,.95,.77)
+            amber=(1.,.78,.25)
+            mask=shadow['mask']
+            rx=shadow['rx']
+            key=shadow['key']
+            positions=((.58,0.),(.49,-.63),(0.,-.77),(-.49,-.63),
+                       (-.58,0.),(-.49,.63),(0.,.77),(.49,.63))
+            for i,(tag,(x,y)) in enumerate(zip(
+                    ('FWD','F-R','RIGHT','B-R','BACK','B-L','LEFT','F-L'),positions)):
+                hit=mask is not None and not mask & (1 << i)
+                label='?' if mask is None else ('BLOCK' if hit else 'OPEN')
+                tint=muted if mask is None else (red if hit else green)
+                panel(x,y,.47,.105)
+                text_at(x,y,tag+':'+label,tint,.043)
+            # Stable ID for the selected direction. The arrow is a display marker.
+            request=add(Marker.ARROW,amber)
+            if key is not None and key<8:
+                a=-key*math.pi/4
+                request.scale.x,request.scale.y,request.scale.z=.019,.053,.05
+                request.points=[Point(x=r*math.cos(a),y=r*math.sin(a),z=.34) for r in (.18,.38)]
+            else:
+                request.action=Marker.DELETE
+            panel(.875,0.,1.95,.13)
+            panel(-.85,0.,1.95,.16)
+            text_at(.875,.665,'RX-ONLY',pale,.046)
+            lock=rx['state'] if rx else 'NO-RX'
+            text_at(.875,0.,lock,green if lock=='LOCKED' else amber,.048)
+            battery=str(rx['battery'])+'%' if rx and rx['battery'] is not None else '--'
+            text_at(.875,-.665,'BAT:'+battery,pale,.046)
+            if shadow['keyboard']:
+                from direction_permit.geometry import LABELS
+                label='KEY:'+(LABELS[key] if key is not None else 'NONE')+'-'+shadow['result']
+                color=red if shadow['result']=='BLOCK' else amber
+            else:
+                label='PREVIEW-ONLY' if mask is not None else 'SCAN:'+shadow['result']
+                color=pale if mask is not None else amber
+            text_at(-.813,0.,label,color,.045)
+            values=rx['velocity'] if rx else ('--','--','--')
+            for y,tag,v in zip((.62,0.,-.62),('VX','VY','WZ'),values):
+                text_at(-.884,y,tag+':'+str(v),pale,.043)
+            return MarkerArray(markers=markers)
 
         colors={'near':(1.,.3,.23),'watch':(1.,.74,.15),
                 'outside':(.46,.86,.97),'unknown':(.72,.72,.76)}
@@ -220,9 +268,15 @@ def process(opt, out, result):
         state={'last':None,'last_t':None,'no_tf':0,'expired':0,'last_stamp':None,'stale':False,
                'next_unknown':0., 'decisions':Counter()}
         guard=DisplayGuard() if opt.decision else None
+        shadow=None
+        if opt.shadow:
+            from shadow import Shadow, describe as shadow_text
+            shadow=Shadow(opt.keys)
 
         def lose_scan(reason):
             now=time.monotonic()
+            if shadow:
+                shadow.gate.invalidate('scan_lost')
             if not state['stale']:
                 state['stale']=True
                 result['outages']+=1
@@ -235,11 +289,14 @@ def process(opt, out, result):
                 state['next_unknown']=0.
             if now>=state['next_unknown']:
                 d=unknown(reason) if guard else None
-                marker_pub.publish(annotations(node.get_clock().now().to_msg(),None,d))
+                marker_pub.publish(annotations(node.get_clock().now().to_msg(),None,d,
+                                                 shadow.snapshot(now) if shadow else None))
                 state['next_unknown']=now+.12
 
         def accept(msg):
             now=time.monotonic()
+            if shadow:
+                shadow.poll(now)
             stamp=Time.from_msg(msg.header.stamp)
             age=(node.get_clock().now().nanoseconds-stamp.nanoseconds)*1e-9
             if expired(age) or (state['last_stamp'] is not None and stamp.nanoseconds<=state['last_stamp']):
@@ -261,6 +318,8 @@ def process(opt, out, result):
                 d=guard.update(reading,now,age)
                 reading['decision']=d
                 state['decisions'][d['status']['前']]+=1
+            if shadow:
+                reading['shadow']=shadow.scan(msg,mount,stamp.nanoseconds,now,age)
             state.update(last=reading,last_t=now,last_stamp=stamp.nanoseconds,stale=False)
             times.append(now)
             stamps.append(stamp.nanoseconds)
@@ -274,7 +333,8 @@ def process(opt, out, result):
             status='unknown' if not reading['nearest'] else reading['levels'][reading['nearest']['sector']]
             flags[status]+=1
             history.write(json.dumps(dict(stamp_ns=stamp.nanoseconds,**reading),ensure_ascii=False)+'\n')
-            marker_pub.publish(annotations(msg.header.stamp,reading,reading.get('decision')))
+            marker_pub.publish(annotations(msg.header.stamp,reading,reading.get('decision'),
+                                           reading.get('shadow')))
             if len(times)==1 or len(times)%10==0:
                 state['sample']=dict(stamp_ns=stamp.nanoseconds,angle_min=msg.angle_min,angle_increment=msg.angle_increment,
                     ranges=[round(d,4) if math.isfinite(d) else None for d in msg.ranges],report=reading)
@@ -310,11 +370,13 @@ def process(opt, out, result):
                     break
         result['startup_s']=round(time.monotonic()-warmup,2)
         driver=start_lidar(stack,out)
+        if shadow:
+            shadow.start(stack,result)
         begin=next_check=time.monotonic()
         result['viewer_requested']=bool(window)
         result['viewer_subscribed']=False
         print('静态观察。净距从带 15 mm 余量的车体轮廓量起。红线 15 cm，黄线 30 cm。',flush=True)
-        if guard:
+        if guard and not shadow:
             print('仅预览，不控制车辆。四个方向按车体平移范围检查，侧向复核只表示候选。',flush=True)
         while time.monotonic()-begin<opt.seconds:
             if driver.poll() is not None or cad.poll() is not None:
@@ -324,6 +386,15 @@ def process(opt, out, result):
                 break
             rclpy.spin_once(node,timeout_sec=.045)
             now=time.monotonic()
+            if shadow:
+                shadow.poll(now)
+                view=shadow.snapshot(now)
+                ident=(view['result'],view['key'],view['rx'] and view['rx']['state'])
+                if ident != shadow.last_print:
+                    print('  '+shadow_text(view),flush=True)
+                    shadow.last_print=ident
+                if shadow.gate.reason=='timeout' and not state['stale']:
+                    lose_scan('雷达数据超过 240 ms')
             if times and (expired(now-times[-1]) or (guard and guard.stale(now))):
                 lose_scan('扫描间断')
             if now>=next_check:
@@ -346,7 +417,9 @@ def process(opt, out, result):
                     near=r['nearest']
                     values='  '.join(f'{name}{r["gaps_m"][name]*100:.0f}' if level!='unknown' else name+'?' for name,level in r['levels'].items())
                     print(f'{prefix}  净距(cm)  {values}   最近 {near["sector"]} {near["gap_m"]*100:.1f} cm  {LEVELS[r["levels"][near["sector"]]]}',flush=True)
-                    if guard:
+                    if shadow:
+                        print('  '+shadow_text(view),flush=True)
+                    elif guard:
                         print(f'  雷达 {100*near["range_m"]:.1f} cm，车体净距 {100*near["gap_m"]:.1f} cm  '+describe(r['decision']),flush=True)
                 if now-begin>6 and not times:
                     raise RuntimeError('未收到可用扫描和 TF，请核对电源、网口及日志')
@@ -380,7 +453,11 @@ def main():
     ap.add_argument('--seconds',type=int,default=15,metavar='5..120',choices=range(5,121))
     ap.add_argument('--view',action='store_true',help='在当前图形桌面打开 RViz')
     ap.add_argument('--decision',action='store_true',help='显示静态方向判断和侧向候选，无控制输出')
+    ap.add_argument('--shadow',action='store_true',help='只读 STM32 轮速并显示雷达八向判断，绝不下发控制')
+    ap.add_argument('--keys',action='store_true',help='仅在终端模拟方向选择，自动开启 --shadow')
     opt=ap.parse_args()
+    opt.shadow=opt.shadow or opt.keys
+    opt.decision=opt.decision or opt.shadow
     if os.getenv('ROS_DOMAIN_ID')!='96' or os.getenv('ROS_AUTOMATIC_DISCOVERY_RANGE')!='LOCALHOST':
         ap.error('请用 bash passive/observe.sh 启动')
     if opt.view and not (os.getenv('DISPLAY') or os.getenv('WAYLAND_DISPLAY')):
@@ -395,7 +472,10 @@ def main():
                 mode='stationary_decision_preview' if opt.decision else 'stationary_display_only',
                 mount_height_estimated=True,motion_output=False)
     try:
-        return process(opt,out,result)
+        code=process(opt,out,result)
+        if opt.shadow and not result.get('joint_ok'):
+            return 2
+        return code
     except (KeyboardInterrupt,OSError,RuntimeError,ValueError) as exc:
         result['error']=str(exc) or '用户中断'
         print(result['error'],file=sys.stderr)
