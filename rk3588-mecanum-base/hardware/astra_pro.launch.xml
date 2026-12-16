@@ -1,0 +1,16 @@
+<launch>
+  <include file="$(find-pkg-share astra_camera)/launch/astra_pro.launch.xml">
+    <arg name="camera_name" value="camera"/>
+    <arg name="enable_color" value="true"/>
+    <arg name="enable_depth" value="true"/>
+    <arg name="enable_ir" value="false"/>
+    <arg name="enable_point_cloud" value="false"/>
+    <arg name="depth_registration" value="true"/>
+    <arg name="color_width" value="640"/>
+    <arg name="color_height" value="480"/>
+    <arg name="color_fps" value="30"/>
+    <arg name="depth_width" value="640"/>
+    <arg name="depth_height" value="480"/>
+    <arg name="depth_fps" value="30"/>
+  </include>
+</launch>

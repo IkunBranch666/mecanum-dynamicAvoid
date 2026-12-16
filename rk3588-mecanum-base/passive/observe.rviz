@@ -1,0 +1,73 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid (10 cm)
+      Enabled: true
+      Value: true
+      Cell Size: 0.1
+      Plane Cell Count: 120
+      Alpha: 0.21
+      Color: 134; 162; 185
+    - Class: rviz_default_plugins/RobotModel
+      Name: C26 CAD (static)
+      Enabled: true
+      Value: true
+      Alpha: 1.0
+      Collision Enabled: false
+      Visual Enabled: true
+      Description Source: Topic
+      Description Topic:
+        Value: /robot_description
+        Depth: 1
+        History Policy: Keep Last
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/LaserScan
+      Name: N10P (360 deg)
+      Enabled: true
+      Value: true
+      Decay Time: 0.16
+      Style: Points
+      Size (Pixels): 5
+      Color: 58; 229; 226
+      Color Transformer: FlatColor
+      Position Transformer: XYZ
+      Topic:
+        Value: /scan
+        Depth: 5
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Clearance (15 / 30 cm)
+      Enabled: true
+      Value: true
+      Topic:
+        Value: /c26_display/ranges
+        Depth: 1
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+  Enabled: true
+  Name: root
+  Global Options:
+    Background Color: 19; 31; 45
+    Fixed Frame: base_footprint
+    Frame Rate: 8
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Angle: -1.57079632679
+      Scale: 335
+      Target Frame: base_footprint
+      X: 0
+      Y: 0
+Window Geometry:
+  Width: 1310
+  Height: 880
+  X: 60
+  Y: 60

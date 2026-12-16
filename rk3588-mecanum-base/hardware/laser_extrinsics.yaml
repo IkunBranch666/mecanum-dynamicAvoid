@@ -1,0 +1,7 @@
+# C26 / N10P. XY and orientation retained from the original mount.
+# Ground to housing seam ~190 mm (user estimate). Optical height not surveyed.
+# Ground to base_link is 60.36 mm, so base_link to laser is 129.64 mm.
+base_link_height_m: 0.06036
+laser_from_base_link:
+  xyz_m: [0.076211, 0.00030059, 0.12964]
+  rpy_rad: [0.0, 0.0, 0.0]
