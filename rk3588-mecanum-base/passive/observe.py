@@ -280,12 +280,15 @@ def process(opt, out, result):
         shadow=None
         if opt.shadow:
             from shadow import Shadow, describe as shadow_text
-            shadow=Shadow(opt.keys, virtual_pad=opt.virtual_pad)
+            shadow=Shadow(opt.keys, virtual_pad=opt.virtual_pad, parked=opt.parked_check)
 
         def lose_scan(reason):
             now=time.monotonic()
             if shadow:
                 shadow.gate.invalidate('scan_lost')
+                if shadow.parked:
+                    shadow.parked.review.lose('scan_lost')
+                    shadow.parked.problems.add('测距或坐标变换中断')
             if not state['stale']:
                 state['stale']=True
                 result['outages']+=1
@@ -328,7 +331,8 @@ def process(opt, out, result):
                 reading['decision']=d
                 state['decisions'][d['status']['前']]+=1
             if shadow:
-                reading['shadow']=shadow.scan(msg,mount,stamp.nanoseconds,now,age)
+                reading['shadow']=shadow.scan(msg,mount,stamp.nanoseconds,now,age,
+                        node.count_publishers('/scan') if opt.parked_check else 1)
             state.update(last=reading,last_t=now,last_stamp=stamp.nanoseconds,stale=False)
             times.append(now)
             stamps.append(stamp.nanoseconds)
@@ -465,10 +469,14 @@ def main():
     ap.add_argument('--shadow',action='store_true',help='只读 STM32 轮速并显示雷达八向判断，绝不下发控制')
     ap.add_argument('--keys',action='store_true',help='仅在终端模拟方向选择，自动开启 --shadow')
     ap.add_argument('--virtual-pad',action='store_true',help='真实 N10P 与终端模拟手柄，完全不打开底盘串口')
+    ap.add_argument('--parked-check',action='store_true',
+                    help='原固件静止核对，须急停锁定。只读轮速、电池和雷达，六组低速几何检查')
     opt=ap.parse_args()
+    if opt.parked_check and (opt.keys or opt.virtual_pad):
+        ap.error('--parked-check 请保持车辆静止，不能与模拟手柄同时使用')
     if opt.virtual_pad and (opt.shadow or opt.keys):
         ap.error('--virtual-pad 不使用串口，请单独使用，不要同时指定 --shadow 或 --keys')
-    opt.shadow=opt.shadow or opt.keys or opt.virtual_pad
+    opt.shadow=opt.shadow or opt.keys or opt.virtual_pad or opt.parked_check
     opt.decision=opt.decision or opt.shadow
     if os.getenv('ROS_DOMAIN_ID')!='96' or os.getenv('ROS_AUTOMATIC_DISCOVERY_RANGE')!='LOCALHOST':
         ap.error('请用 bash passive/observe.sh 启动')
@@ -485,6 +493,8 @@ def main():
                 mount_height_estimated=True,motion_output=False)
     try:
         code=process(opt,out,result)
+        if opt.parked_check:
+            return code if result.get('parked_ok') else 2
         if opt.virtual_pad:
             return code if result.get('preview_ok') else 2
         if opt.shadow and not result.get('joint_ok'):

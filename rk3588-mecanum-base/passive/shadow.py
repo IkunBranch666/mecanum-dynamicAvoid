@@ -114,7 +114,13 @@ class DirectionView:
 
 class Shadow:
     """Read-only feedback plus a local, latched direction selector. No transport TX."""
-    def __init__(self, keys=False, virtual_pad=False):
+    def __init__(self, keys=False, virtual_pad=False, parked=False):
+        self.parked = None
+        if parked:
+            if keys or virtual_pad:
+                raise ValueError('静止核对不能与模拟按键混用')
+            from parked import ParkedReview
+            self.parked = ParkedReview()
         self.virtual_pad = virtual_pad
         self.keys = keys or virtual_pad
         self.key_results = {}
@@ -143,6 +149,9 @@ class Shadow:
                   '按一次保持，空格回中。键盘不控制车辆。', flush=True)
         result.update(mode='stationary_shadow', keyboard_preview=self.keys, uart_tx_enabled=False,
                       motion_output=False, hand_buttons_available=False)
+        if self.parked:
+            result['mode'] = 'parked_review'
+            print('静止核对，保持急停锁定，勿推摇杆或转动车轮。只读串口。', flush=True)
         if self.virtual_pad:
             # Stop before even looking up the UART. Only the controlling
             # terminal is read, irrespective of the attached MCU firmware.
@@ -173,6 +182,8 @@ class Shadow:
         else:
             self.max_gap = max(self.max_gap, now-self.received)
         self.received, self.last = now, frames[-1]
+        if self.parked:
+            self.parked.feedback(frames)
         self.count += len(frames)
         for f in frames:
             self.locked += int(f.estop_latched)
@@ -216,9 +227,11 @@ class Shadow:
                       age_ms=round(age*1000,1), direction=direction, imu_valid=f.imu_axes is not None)
         return dict(**data, rx=rx, keyboard=self.keys, virtual_pad=self.virtual_pad)
 
-    def scan(self, msg, mount, stamp, now, age):
+    def scan(self, msg, mount, stamp, now, age, sources=1):
         self.gate.scan(msg, mount, stamp, now, age)
         view = self.snapshot(now)
+        if self.parked:
+            view['parked'] = self.parked.observe(msg,mount,stamp,now,age,view['rx'],view['mask'],sources)
         self.scans += 1
         self.key_counts[view['result']] += 1
         if view['key'] is not None:
@@ -261,6 +274,8 @@ class Shadow:
             uart_error=self.problem, last=current, feedback_locked_ok=rx_ok)
         result['joint_ok']=bool(result.get('check_ok') and rx_ok and current['mask'] is not None
                                 and self.joint >= 10 and self.joint >= .8*self.scans)
+        if self.parked:
+            self.parked.finish(result, now)
         print(f'只读汇总 串口 {self.count} 帧，急停锁定 {self.locked} 帧，'
               f'有效联合观察 {self.joint}/{self.scans} 圈，'
               + ('联合观察通过' if result['joint_ok'] else '联合观察待核对'), flush=True)
@@ -286,4 +301,14 @@ def describe(view):
         risk = '预计拦截 ' + ('、'.join(blocked) or '本圈未见')
     if view['keyboard']:
         risk += '  模拟键 ' + (NAMES[key] if key is not None else '无') + ' ' + WORDS[view['result']]
+    if view.get('parked'):
+        check = view['parked']
+        if check['status']=='observed':
+            words = {'clear':'未见阻挡','near':'近物','yield':'动态暂缓'}
+            risk = '低速模型  '+'  '.join(label+' '+words.get(
+                check['probes'][k]['state'],'未知') for k,label in
+                [('front','前'),('back','后'),('left','左'),('right','右')])
+        else:
+            risk = '静止核对  '+{'no_feedback':'等串口','inhibited':'请保持锁定并复查',
+                              'warmup':'等待连续三圈'}.get(check['status'],'未知')
     return text+'  '+risk
