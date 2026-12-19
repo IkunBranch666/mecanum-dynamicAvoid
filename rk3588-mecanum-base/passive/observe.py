@@ -186,11 +186,16 @@ def annotations(stamp, reading, decision=None, shadow=None):
                 request.action=Marker.DELETE
             panel(.875,0.,1.95,.13)
             panel(-.85,0.,1.95,.16)
-            text_at(.875,.665,'RX-ONLY',pale,.046)
-            lock=rx['state'] if rx else 'NO-RX'
-            text_at(.875,0.,lock,green if lock=='LOCKED' else amber,.048)
-            battery=str(rx['battery'])+'%' if rx and rx['battery'] is not None else '--'
-            text_at(.875,-.665,'BAT:'+battery,pale,.046)
+            if shadow.get('virtual_pad'):
+                text_at(.875,.665,'N10P',pale,.046)
+                text_at(.875,0.,'SIM-PAD',amber,.048)
+                text_at(.875,-.665,'UART-OFF',green,.046)
+            else:
+                text_at(.875,.665,'RX-ONLY',pale,.046)
+                lock=rx['state'] if rx else 'NO-RX'
+                text_at(.875,0.,lock,green if lock=='LOCKED' else amber,.048)
+                battery=str(rx['battery'])+'%' if rx and rx['battery'] is not None else '--'
+                text_at(.875,-.665,'BAT:'+battery,pale,.046)
             if shadow['keyboard']:
                 from direction_permit.geometry import LABELS
                 label='KEY:'+(LABELS[key] if key is not None else 'NONE')+'-'+shadow['result']
@@ -199,9 +204,13 @@ def annotations(stamp, reading, decision=None, shadow=None):
                 label='PREVIEW-ONLY' if mask is not None else 'SCAN:'+shadow['result']
                 color=pale if mask is not None else amber
             text_at(-.813,0.,label,color,.045)
-            values=rx['velocity'] if rx else ('--','--','--')
-            for y,tag,v in zip((.62,0.,-.62),('VX','VY','WZ'),values):
-                text_at(-.884,y,tag+':'+str(v),pale,.043)
+            if shadow.get('virtual_pad'):
+                for y,hint in zip((.62,0.,-.62),('WASD','QEZC','SPACE=RESET')):
+                    text_at(-.884,y,hint,pale,.039)
+            else:
+                values=rx['velocity'] if rx else ('--','--','--')
+                for y,tag,v in zip((.62,0.,-.62),('VX','VY','WZ'),values):
+                    text_at(-.884,y,tag+':'+str(v),pale,.043)
             return MarkerArray(markers=markers)
 
         colors={'near':(1.,.3,.23),'watch':(1.,.74,.15),
@@ -271,7 +280,7 @@ def process(opt, out, result):
         shadow=None
         if opt.shadow:
             from shadow import Shadow, describe as shadow_text
-            shadow=Shadow(opt.keys)
+            shadow=Shadow(opt.keys, virtual_pad=opt.virtual_pad)
 
         def lose_scan(reason):
             now=time.monotonic()
@@ -455,8 +464,11 @@ def main():
     ap.add_argument('--decision',action='store_true',help='显示静态方向判断和侧向候选，无控制输出')
     ap.add_argument('--shadow',action='store_true',help='只读 STM32 轮速并显示雷达八向判断，绝不下发控制')
     ap.add_argument('--keys',action='store_true',help='仅在终端模拟方向选择，自动开启 --shadow')
+    ap.add_argument('--virtual-pad',action='store_true',help='真实 N10P 与终端模拟手柄，完全不打开底盘串口')
     opt=ap.parse_args()
-    opt.shadow=opt.shadow or opt.keys
+    if opt.virtual_pad and (opt.shadow or opt.keys):
+        ap.error('--virtual-pad 不使用串口，请单独使用，不要同时指定 --shadow 或 --keys')
+    opt.shadow=opt.shadow or opt.keys or opt.virtual_pad
     opt.decision=opt.decision or opt.shadow
     if os.getenv('ROS_DOMAIN_ID')!='96' or os.getenv('ROS_AUTOMATIC_DISCOVERY_RANGE')!='LOCALHOST':
         ap.error('请用 bash passive/observe.sh 启动')
@@ -473,6 +485,8 @@ def main():
                 mount_height_estimated=True,motion_output=False)
     try:
         code=process(opt,out,result)
+        if opt.virtual_pad:
+            return code if result.get('preview_ok') else 2
         if opt.shadow and not result.get('joint_ok'):
             return 2
         return code

@@ -81,6 +81,7 @@ class PermitEncoder:
         self.parser = FeedbackParser()
         self.recent = deque(maxlen=16)
         self.high_water = -1
+        self.rebuilding = False
         self.seq = 0
 
     def feed_feedback(self, chunk, received_ms):
@@ -88,6 +89,7 @@ class PermitEncoder:
         for f in frames:
             if not f.compatible:
                 self.recent.clear()
+                self.rebuilding = False
             elif not self.recent or f.received_ms >= self.recent[-1].received_ms:
                 self.recent.append(f)
         return frames
@@ -95,10 +97,20 @@ class PermitEncoder:
     def scan(self, stamp_ms, now_ms, ranges, angle_min, angle_step, mount=MOUNT):
         if not self.recent:
             return Decision(b'', 'no_compatible_feedback', 0, self.seq)
+        # A veto consumes the entire MCU challenge history. The next sweep can
+        # start before the first new feedback (e.g. 105 ms age, 100 ms period).
+        # Repeatedly revoking in that window would discard every new anchor.
+        # Stay silent and keep only post-veto frames until a full sweep fits.
+        if (self.rebuilding and math.isfinite(stamp_ms) and math.isfinite(now_ms)
+                and 0 <= now_ms-stamp_ms < 180
+                and self.high_water < stamp_ms < self.recent[0].received_ms):
+            self.high_water = stamp_ms
+            return Decision(b'', 'awaiting_fresh_anchor', 0, self.seq)
         self.seq = (self.seq + 1) & 65535
         def veto(reason):
             token = self.recent[-1].token
             self.recent.clear()
+            self.rebuilding = True
             return Decision(_encode(token, self.seq, 0, False), reason, 0, self.seq)
         if not math.isfinite(stamp_ms) or not math.isfinite(now_ms) or not 0 <= now_ms-stamp_ms < 180:
             return veto('scan_age')
@@ -111,6 +123,7 @@ class PermitEncoder:
         mask, reason = scan_mask(stamp_ms, ranges, angle_min, angle_step, mount)
         if mask is None:
             return veto(reason)
+        self.rebuilding = False
         while self.recent and self.recent[0].received_ms <= ref.received_ms:
             self.recent.popleft()
         return Decision(_encode(ref.token, self.seq, mask, True), 'ok', mask, self.seq)

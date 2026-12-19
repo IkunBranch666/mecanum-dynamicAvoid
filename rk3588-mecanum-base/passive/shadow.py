@@ -114,8 +114,11 @@ class DirectionView:
 
 class Shadow:
     """Read-only feedback plus a local, latched direction selector. No transport TX."""
-    def __init__(self, keys=False):
-        self.keys = keys
+    def __init__(self, keys=False, virtual_pad=False):
+        self.virtual_pad = virtual_pad
+        self.keys = keys or virtual_pad
+        self.key_results = {}
+        self.usable = 0
         self.gate = DirectionView()
         self.parser = FeedbackParser()
         self.fd = self.console = self.last = self.received = None
@@ -131,7 +134,7 @@ class Shadow:
     def start(self, stack, result):
         if self.keys:
             if not sys.stdin.isatty() or not os.ttyname(sys.stdin.fileno()).startswith('/dev/pts/'):
-                raise RuntimeError('--keys 需要交互式终端，纯观察时去掉此参数')
+                raise RuntimeError('模拟按键需要交互式终端，可在板端桌面或 SSH 终端运行')
             self.console = sys.stdin.fileno()
             original = termios.tcgetattr(self.console)
             stack.callback(termios.tcsetattr, self.console, termios.TCSANOW, original)
@@ -140,6 +143,13 @@ class Shadow:
                   '按一次保持，空格回中。键盘不控制车辆。', flush=True)
         result.update(mode='stationary_shadow', keyboard_preview=self.keys, uart_tx_enabled=False,
                       motion_output=False, hand_buttons_available=False)
+        if self.virtual_pad:
+            # Stop before even looking up the UART. Only the controlling
+            # terminal is read, irrespective of the attached MCU firmware.
+            result.update(mode='laser_virtual_pad', uart_opened=False, uart_access='disabled')
+            stack.callback(self.finish, result)
+            print('真实 N10P + 模拟手柄。底盘串口关闭，预览不控制车辆。',flush=True)
+            return
         try:
             if not Path(DEFAULT_PORT).is_char_device():
                 raise FileNotFoundError('未发现 STM32 串口')
@@ -204,14 +214,18 @@ class Shadow:
             rx = dict(state=state, flags=f.flags, velocity=list(f[:3]),
                       battery=f.battery_percent if f.flags & FEEDBACK_BATTERY_VALID else None,
                       age_ms=round(age*1000,1), direction=direction, imu_valid=f.imu_axes is not None)
-        return dict(**data, rx=rx, keyboard=self.keys)
+        return dict(**data, rx=rx, keyboard=self.keys, virtual_pad=self.virtual_pad)
 
     def scan(self, msg, mount, stamp, now, age):
         self.gate.scan(msg, mount, stamp, now, age)
         view = self.snapshot(now)
         self.scans += 1
         self.key_counts[view['result']] += 1
+        if view['key'] is not None:
+            target = LABELS[view['key']]
+            self.key_results.setdefault(target, Counter())[view['result']] += 1
         if view['mask'] is not None:
+            self.usable += 1
             for i, name in enumerate(LABELS):
                 self.veto_counts[name] += int(not view['mask'] & (1 << i))
             if view['rx'] is not None:
@@ -221,6 +235,19 @@ class Shadow:
     def finish(self, result):
         now=time.monotonic()
         current=self.snapshot(now)
+        if self.virtual_pad:
+            result['virtual_pad'] = dict(scans=self.scans, usable=self.usable, last=current,
+                choices={k:dict(v) for k,v in self.key_results.items()},
+                blocked_scans={k:self.veto_counts[k] for k in LABELS},
+                preview_counts=dict(self.key_counts))
+            # An observer with no button presses can still have a healthy
+            # scan stream. Report exercised inputs separately from health.
+            result['preview_ok'] = bool(result.get('check_ok') and current['mask'] is not None
+                and self.usable >= 10 and self.usable >= self.scans*.8
+                and not result['uart_opened'] and not result['uart_tx_enabled'])
+            print(f'模拟预览  有效 {self.usable}/{self.scans} 圈，'
+                  f'已选过 {len(self.key_results)} 种输入，未打开底盘串口。', flush=True)
+            return
         rx_ok=bool(current['rx'] and self.count and self.locked == self.count == self.inhibited
                    and self.max_gap < RX_TIMEOUT and not self.parser.rejected and not self.problem)
         rx_hz=((self.count-self.first_batch)/(self.received-self.first_rx)
@@ -241,7 +268,9 @@ class Shadow:
 
 def describe(view):
     mask, rx, key = view['mask'], view['rx'], view['key']
-    if rx is None:
+    if view.get('virtual_pad'):
+        text = '模拟手柄，底盘串口关闭'
+    elif rx is None:
         text = '串口无新反馈'
     else:
         vx, vy, wz = rx['velocity']

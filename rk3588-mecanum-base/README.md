@@ -18,6 +18,28 @@ bash passive/observe.sh --decision --view --seconds 120
 - [雷达外参](hardware/laser_extrinsics.yaml)记录了离地高度约 190 mm，其中 `base_link` 离地 60.36 mm。此高度根据外壳接缝估测，光学中心尚未精测。
 - 静态显示采用 37 cm × 29 cm 的预留车体轮廓。距离按回波到轮廓的最近水平距离计算。15 cm 和 30 cm 是显示分区，不能作为实车停车距离。盲区、扫描平面外及回波不足的区域都不能视为畅通。
 
+## 只接雷达，用键盘模拟手柄
+
+STM32 保持断电，RK3588 和网口 N10P 供电。进入本目录，在 NoMachine 桌面终端执行以下命令。
+
+```bash
+bash passive/observe.sh --virtual-pad --view --seconds 120
+```
+
+普通 SSH 终端去掉 `--view` 即可。让键盘焦点留在终端。此模式不打开底盘串口，不发布速度，不需要接入 USB 手柄。请勿同时指定 `--keys` 或 `--shadow`。RViz 顶部应显示 `N10P / SIM-PAD / UART-OFF`。
+
+| 操作 | 预览 |
+| --- | --- |
+| W、D、S、A | 前、右、后、左 |
+| Q、E、Z、C | 左前、右前、左后、右后 |
+| J 或 L、M | 检查原地旋转、混合输入 |
+| 空格 | 回中 |
+| Ctrl+C | 结束本次观察 |
+
+按一次保留选择。`BLOCK` 表示所选方向按当前模型会被拦截，`FOLLOW` 表示模拟放行。障碍解除后仍按住原方向会显示 `RECENTER`，须先按空格再选方向。`OPEN` 仅表示这一圈对应的检查区域内未见阻挡。界面上不会因为按键而移动车体模型。
+
+每次运行会在 `.run/observe_*/` 中保存逐圈的 `ranges.jsonl` 及 `summary.json`。`preview_ok` 反映雷达、坐标和显示是否正常，`virtual_pad.choices` 记录选过的方向及各状态圈数。`uart_opened`、`uart_tx_enabled` 和 `motion_output` 应均为 `false`。这些结果仅用于观察，不能证明机械制动性能。
+
 ## 主线原固件的串口与雷达联合观察
 
 手柄接收器仍插在 STM32 上。保持急停锁定，不用推杆。在 RK3588 桌面终端进入项目目录，执行下列命令。
