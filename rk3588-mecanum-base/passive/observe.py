@@ -282,6 +282,17 @@ def process(opt, out, result):
             from shadow import Shadow, describe as shadow_text
             shadow=Shadow(opt.keys, virtual_pad=opt.virtual_pad, parked=opt.parked_check)
 
+        box = None
+        if opt.parked_check:
+            from box_review import BoxReview, coverage_details, gap_text
+            if getattr(opt, 'box_check', None):
+                box = BoxReview(opt.box_check)
+                # Shadow.finish runs first on exit and supplies the locked run verdict.
+                stack.callback(box.finish, result)
+                print(f'纸箱固定在雷达{box.label}方 {box.target*100:.0f} cm。保持锁定，勿挪动纸箱。', flush=True)
+            scans_log = stack.enter_context((out/'scan_samples.jsonl').open('x', encoding='utf8'))
+            result['coverage_failures'] = 0
+
         def lose_scan(reason):
             now=time.monotonic()
             if shadow:
@@ -333,6 +344,25 @@ def process(opt, out, result):
             if shadow:
                 reading['shadow']=shadow.scan(msg,mount,stamp.nanoseconds,now,age,
                         node.count_publishers('/scan') if opt.parked_check else 1)
+            if opt.parked_check:
+                check = reading['shadow']['parked']
+                if check['reason'] == 'coverage':
+                    detail = coverage_details(msg, mount)
+                    reading['coverage_detail'] = detail
+                    result['coverage_failures'] += 1
+                    if not result.get('first_coverage') or len(times) > 0 and result['first_coverage']['scan'] == 1:
+                        result['first_coverage'] = dict(scan=len(times)+1, **detail)
+                        print(f'第 {len(times)+1} 圈覆盖不足，'+gap_text(detail), flush=True)
+                if box:
+                    reading['box'] = box.observe(msg, mount, stamp.nanoseconds, check,
+                                                 shadow.parked.started is not None)
+                # Retain every target sweep, plus anomalous sweeps in normal parked mode.
+                if box or check['reason'] == 'coverage':
+                    sample = dict(scan=len(times)+1, stamp_ns=stamp.nanoseconds, reason=check['reason'],
+                                  angle_min=msg.angle_min, angle_increment=msg.angle_increment,
+                                  range_min=msg.range_min, range_max=msg.range_max,
+                                  ranges=[float(r) if math.isfinite(r) else None for r in msg.ranges])
+                    scans_log.write(json.dumps(sample, separators=(',', ':'))+'\n')
             state.update(last=reading,last_t=now,last_stamp=stamp.nanoseconds,stale=False)
             times.append(now)
             stamps.append(stamp.nanoseconds)
@@ -458,6 +488,8 @@ def process(opt, out, result):
                     near=r['nearest']
                     values='  '.join(f'{name}{r["gaps_m"][name]*100:.0f}' if level!='unknown' else name+'?' for name,level in r['levels'].items())
                     print(f'{prefix}  净距(cm)  {values}   最近 {near["sector"]} {near["gap_m"]*100:.1f} cm  {LEVELS[r["levels"][near["sector"]]]}',flush=True)
+                    if box:
+                        print('  '+box.describe(r['box']), flush=True)
                     if shadow:
                         print('  '+shadow_text(view),flush=True)
                     elif guard:
@@ -496,7 +528,7 @@ def process(opt, out, result):
 
 def main():
     ap=argparse.ArgumentParser(description='N10P 与静止 C26 车体模型的只读近距显示')
-    ap.add_argument('--seconds',type=int,default=15,metavar='5..120',choices=range(5,121))
+    ap.add_argument('--seconds',type=int,metavar='5..120',choices=range(5,121))
     ap.add_argument('--view',action='store_true',help='在当前图形桌面打开 RViz')
     ap.add_argument('--decision',action='store_true',help='显示静态方向判断和侧向候选，无控制输出')
     ap.add_argument('--shadow',action='store_true',help='只读 STM32 轮速并显示雷达八向判断，绝不下发控制')
@@ -504,7 +536,13 @@ def main():
     ap.add_argument('--virtual-pad',action='store_true',help='真实 N10P 与终端模拟手柄，完全不打开底盘串口')
     ap.add_argument('--parked-check',action='store_true',
                     help='原固件静止核对，须急停锁定。只读轮速、电池和雷达，六组低速几何检查')
+    ap.add_argument('--box-check', choices=('front','right'),
+                    help='单方向静止核对，先摆好箱子再启动。正前 25 cm，正右 30 cm。默认 8 秒')
     opt=ap.parse_args()
+    if opt.seconds is None:
+        opt.seconds = 8 if opt.box_check else 15
+    if opt.box_check:
+        opt.parked_check = True
     if opt.parked_check and (opt.keys or opt.virtual_pad):
         ap.error('--parked-check 请保持车辆静止，不能与模拟手柄同时使用')
     if opt.virtual_pad and (opt.shadow or opt.keys):
@@ -528,6 +566,8 @@ def main():
         code=process(opt,out,result)
         if result.get('interrupted'):
             return 130
+        if opt.box_check and not result.get('box_ok'):
+            return 2
         if opt.parked_check:
             return code if result.get('parked_ok') else 2
         if opt.virtual_pad:
@@ -539,12 +579,16 @@ def main():
         result.update(error='用户中断，采样未完成', interrupted=True, completed=False)
         if opt.parked_check:
             result['parked_ok']=False
+            if opt.box_check:
+                result['box_ok']=False
         print(result['error'],file=sys.stderr)
         return 130
     except (OSError,RuntimeError,ValueError) as exc:
         result['error']=str(exc) or type(exc).__name__
         if opt.parked_check:
             result['parked_ok']=False
+            if opt.box_check:
+                result['box_ok']=False
         print(result['error'],file=sys.stderr)
         return 1
     finally:
