@@ -137,7 +137,7 @@ class Shadow:
         self.problem = ''
         self.last_print = None
 
-    def start(self, stack, result):
+    def start(self, stack, result, out=None):
         if self.keys:
             if not sys.stdin.isatty() or not os.ttyname(sys.stdin.fileno()).startswith('/dev/pts/'):
                 raise RuntimeError('模拟按键需要交互式终端，可在板端桌面或 SSH 终端运行')
@@ -151,6 +151,8 @@ class Shadow:
                       motion_output=False, hand_buttons_available=False)
         if self.parked:
             result['mode'] = 'parked_review'
+            if out is not None:
+                self.parked.record(stack, out)
             print('静止核对，保持急停锁定，勿推摇杆或转动车轮。只读串口。', flush=True)
         if self.virtual_pad:
             # Stop before even looking up the UART. Only the controlling
@@ -183,7 +185,7 @@ class Shadow:
             self.max_gap = max(self.max_gap, now-self.received)
         self.received, self.last = now, frames[-1]
         if self.parked:
-            self.parked.feedback(frames)
+            self.parked.feedback(frames, now)
         self.count += len(frames)
         for f in frames:
             self.locked += int(f.estop_latched)
@@ -225,6 +227,16 @@ class Shadow:
             rx = dict(state=state, flags=f.flags, velocity=list(f[:3]),
                       battery=f.battery_percent if f.flags & FEEDBACK_BATTERY_VALID else None,
                       age_ms=round(age*1000,1), direction=direction, imu_valid=f.imu_axes is not None)
+        if self.parked:
+            last = self.parked.last
+            if not rx:
+                last = {'status': 'no_feedback'}
+            elif rx['state'] != 'LOCKED' or any(rx['velocity']) or self.parked.bad_since_scan:
+                last = {'status': 'inhibited'}
+            elif data['mask'] is None or last is None:
+                last = {'status': 'warmup' if self.gate.reason in ('startup', 'warmup')
+                        else 'invalid'}
+            data['parked'] = last
         return dict(**data, rx=rx, keyboard=self.keys, virtual_pad=self.virtual_pad)
 
     def scan(self, msg, mount, stamp, now, age, sources=1):
@@ -276,9 +288,12 @@ class Shadow:
                                 and self.joint >= 10 and self.joint >= .8*self.scans)
         if self.parked:
             self.parked.finish(result, now)
+        label = '联合观察通过' if result['joint_ok'] else '联合观察待核对'
+        if self.parked and not result.get('completed', True):
+            label = '联合观察未完成'
         print(f'只读汇总 串口 {self.count} 帧，急停锁定 {self.locked} 帧，'
               f'有效联合观察 {self.joint}/{self.scans} 圈，'
-              + ('联合观察通过' if result['joint_ok'] else '联合观察待核对'), flush=True)
+              + label, flush=True)
 
 
 def describe(view):
@@ -310,5 +325,8 @@ def describe(view):
                 [('front','前'),('back','后'),('left','左'),('right','右')])
         else:
             risk = '静止核对  '+{'no_feedback':'等串口','inhibited':'请保持锁定并复查',
+                              'invalid':'扫描无效', 'invalidated':'本轮失效，需重新核对',
                               'warmup':'等待连续三圈'}.get(check['status'],'未知')
+        if check.get('run_flagged'):
+            risk += '  本轮已有异常，后续仅供诊断'
     return text+'  '+risk

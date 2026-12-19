@@ -384,17 +384,41 @@ def process(opt, out, result):
         result['startup_s']=round(time.monotonic()-warmup,2)
         driver=start_lidar(stack,out)
         if shadow:
-            shadow.start(stack,result)
+            shadow.start(stack,result,out)
         begin=next_check=time.monotonic()
         result['viewer_requested']=bool(window)
         result['viewer_subscribed']=False
         print('静态观察。净距从带 15 mm 余量的车体轮廓量起。红线 15 cm，黄线 30 cm。',flush=True)
         if guard and not shadow:
             print('仅预览，不控制车辆。四个方向按车体平移范围检查，侧向复核只表示候选。',flush=True)
-        while time.monotonic()-begin<opt.seconds:
+        parked = shadow.parked if shadow else None
+        if parked:
+            result.update(completed=False, requested_s=opt.seconds)
+            # Finish writing the current pair of scan/feedback records before
+            # unwinding the observer. Do not convert Ctrl+C into a scan failure.
+            def interrupt(*_):
+                result['error'] = '用户中断，采样未完成'
+                result['interrupted'] = True
+            previous = signal.signal(signal.SIGINT, interrupt)
+            stack.callback(signal.signal, signal.SIGINT, previous)
+        while True:
+            now = time.monotonic()
+            if parked:
+                if result.get('interrupted'):
+                    break
+                if parked.started is not None and now-parked.started >= opt.seconds:
+                    result['completed'] = True
+                    break
+                if parked.started is None and now-begin > 6:
+                    result['error'] = '启动六秒内未获得连续三圈有效扫描'
+                    break
+            elif now-begin >= opt.seconds:
+                break
             if driver.poll() is not None or cad.poll() is not None:
                 raise RuntimeError('雷达或模型进程提前退出，请查阅日志')
             if window and window.poll() is not None:
+                if parked:
+                    result['error'] = 'RViz 提前关闭，采样未完成'
                 print('RViz 已关闭，结束本次观察。')
                 break
             rclpy.spin_once(node,timeout_sec=.045)
@@ -422,7 +446,11 @@ def process(opt, out, result):
                     result['viewer_subscribed']=True
                 if node.count_publishers('/cmd_vel') or node.count_subscribers('/cmd_vel'):
                     raise RuntimeError('当前域有速度端点，结束观察')
-                prefix=f'{now-begin:4.1f}s  {c:.1f} °C  {len(times)} 圈'
+                elapsed = f'{now-begin:4.1f}s'
+                if parked:
+                    elapsed = ('预热' if parked.started is None else
+                               f'{now-parked.started:4.1f}/{opt.seconds}s')
+                prefix=f'{elapsed}  {c:.1f} °C  {len(times)} 圈'
                 r=state['last']
                 if not r or state['stale'] or not r['nearest']:
                     print(prefix,'  测距未知，等待 /scan 和 TF',flush=True)
@@ -436,6 +464,9 @@ def process(opt, out, result):
                         print(f'  雷达 {100*near["range_m"]:.1f} cm，车体净距 {100*near["gap_m"]:.1f} cm  '+describe(r['decision']),flush=True)
                 if now-begin>6 and not times:
                     raise RuntimeError('未收到可用扫描和 TF，请核对电源、网口及日志')
+        if parked:
+            result['timed_s'] = (round(time.monotonic()-parked.started, 3)
+                                 if parked.started is not None else 0.)
         hz=(len(times)-1)/(times[-1]-times[0]) if len(times)>1 else 0.
         result.update(n=len(times),hz=round(hz,3),angles_seen=len(received),sources=node.count_publishers('/scan'),
                       last=state['last'],no_tf=state['no_tf'],expired=state['expired'],levels=dict(flags),
@@ -456,8 +487,10 @@ def process(opt, out, result):
                 and result['max_scan_interval_s']<=.3 and result['no_tf']==0
                 and (not guard or result['decision_ready'])
                 and (not opt.view or result['viewer_subscribed']))
-        result['check_ok']=ok
-        print('全周扫描和 TF 核对', '通过' if ok else '待复核',f'{hz:.2f} Hz，原裁剪区每圈中位数 {result["old_sector_median"]} 点。',flush=True)
+        complete = result.get('completed', True)
+        result['check_ok']=ok and complete
+        verdict = '未完成' if not complete else ('通过' if ok else '待复核')
+        print('全周扫描和 TF 核对', verdict,f'{hz:.2f} Hz，原裁剪区每圈中位数 {result["old_sector_median"]} 点。',flush=True)
         return 0 if ok else 2
 
 
@@ -493,6 +526,8 @@ def main():
                 mount_height_estimated=True,motion_output=False)
     try:
         code=process(opt,out,result)
+        if result.get('interrupted'):
+            return 130
         if opt.parked_check:
             return code if result.get('parked_ok') else 2
         if opt.virtual_pad:
@@ -500,8 +535,16 @@ def main():
         if opt.shadow and not result.get('joint_ok'):
             return 2
         return code
-    except (KeyboardInterrupt,OSError,RuntimeError,ValueError) as exc:
-        result['error']=str(exc) or '用户中断'
+    except KeyboardInterrupt:
+        result.update(error='用户中断，采样未完成', interrupted=True, completed=False)
+        if opt.parked_check:
+            result['parked_ok']=False
+        print(result['error'],file=sys.stderr)
+        return 130
+    except (OSError,RuntimeError,ValueError) as exc:
+        result['error']=str(exc) or type(exc).__name__
+        if opt.parked_check:
+            result['parked_ok']=False
         print(result['error'],file=sys.stderr)
         return 1
     finally:
