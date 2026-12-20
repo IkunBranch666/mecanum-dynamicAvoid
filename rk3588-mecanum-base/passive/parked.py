@@ -81,7 +81,7 @@ class ParkedReview:
             self.ready_scans += 1
             if self.started is None:
                 self.started = now
-                print('已连续收到三圈有效扫描，开始静止计时。请等待自动结束。', flush=True)
+                print('已连续收到三圈有效扫描，正在核对静止状态。请等待自动结束。', flush=True)
             if self.review.mask != manual_mask:
                 self.problems.add('方向检查与扫描几何不一致')
         if rx is None:

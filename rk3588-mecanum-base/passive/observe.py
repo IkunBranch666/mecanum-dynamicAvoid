@@ -286,10 +286,12 @@ def process(opt, out, result):
         if opt.parked_check:
             from box_review import BoxReview, coverage_details, gap_text
             if getattr(opt, 'box_check', None):
-                box = BoxReview(opt.box_check)
+                box = BoxReview(opt.box_check, getattr(opt, 'wait_aligned', False))
                 # Shadow.finish runs first on exit and supplies the locked run verdict.
                 stack.callback(box.finish, result)
-                print(f'纸箱固定在雷达{box.label}方 {box.target*100:.0f} cm。保持锁定，勿挪动纸箱。', flush=True)
+                print(f'雷达{box.label}方目标距离 {box.target*100:.0f} cm。保持急停锁定。', flush=True)
+                if box.wait_aligned:
+                    print('最多等 20 秒对准箱面。只调整纸箱，摆好后退开，听从终端计时提示。', flush=True)
             scans_log = stack.enter_context((out/'scan_samples.jsonl').open('x', encoding='utf8'))
             result['coverage_failures'] = 0
 
@@ -355,7 +357,8 @@ def process(opt, out, result):
                         print(f'第 {len(times)+1} 圈覆盖不足，'+gap_text(detail), flush=True)
                 if box:
                     reading['box'] = box.observe(msg, mount, stamp.nanoseconds, check,
-                                                 shadow.parked.started is not None)
+                                                 shadow.parked.started is not None,
+                                                 now=now, mask=reading['shadow']['mask'])
                 # Retain every target sweep, plus anomalous sweeps in normal parked mode.
                 if box or check['reason'] == 'coverage':
                     sample = dict(scan=len(times)+1, stamp_ns=stamp.nanoseconds, reason=check['reason'],
@@ -422,6 +425,9 @@ def process(opt, out, result):
         if guard and not shadow:
             print('仅预览，不控制车辆。四个方向按车体平移范围检查，侧向复核只表示候选。',flush=True)
         parked = shadow.parked if shadow else None
+        def timed_from():
+            return box.started if box and box.wait_aligned else parked.started
+
         if parked:
             result.update(completed=False, requested_s=opt.seconds)
             # Finish writing the current pair of scan/feedback records before
@@ -436,7 +442,15 @@ def process(opt, out, result):
             if parked:
                 if result.get('interrupted'):
                     break
-                if parked.started is not None and now-parked.started >= opt.seconds:
+                start = timed_from()
+                if box and box.wait_aligned and start is None and parked.started is not None:
+                    if parked.problems:
+                        result['error'] = '准备期间静止或扫描检查异常，已结束本轮'
+                        break
+                    if now-parked.started >= 20.:
+                        result['error'] = '准备超时，未在 20 秒内对准并稳定，未开始正式计时'
+                        break
+                if start is not None and now-start >= opt.seconds:
                     result['completed'] = True
                     break
                 if parked.started is None and now-begin > 6:
@@ -478,8 +492,13 @@ def process(opt, out, result):
                     raise RuntimeError('当前域有速度端点，结束观察')
                 elapsed = f'{now-begin:4.1f}s'
                 if parked:
-                    elapsed = ('预热' if parked.started is None else
-                               f'{now-parked.started:4.1f}/{opt.seconds}s')
+                    start = timed_from()
+                    if parked.started is None:
+                        elapsed = '预热'
+                    elif start is None:
+                        elapsed = f'对准 {now-parked.started:4.1f}/20s'
+                    else:
+                        elapsed = f'{now-start:4.1f}/{opt.seconds}s'
                 prefix=f'{elapsed}  {c:.1f} °C  {len(times)} 圈'
                 r=state['last']
                 if not r or state['stale'] or not r['nearest']:
@@ -497,8 +516,11 @@ def process(opt, out, result):
                 if now-begin>6 and not times:
                     raise RuntimeError('未收到可用扫描和 TF，请核对电源、网口及日志')
         if parked:
-            result['timed_s'] = (round(time.monotonic()-parked.started, 3)
-                                 if parked.started is not None else 0.)
+            start = timed_from()
+            result['timed_s'] = round(time.monotonic()-start, 3) if start is not None else 0.
+            if box and box.wait_aligned and parked.started is not None:
+                end = start if start is not None else time.monotonic()
+                result['alignment_s'] = round(end-parked.started, 3)
         hz=(len(times)-1)/(times[-1]-times[0]) if len(times)>1 else 0.
         result.update(n=len(times),hz=round(hz,3),angles_seen=len(received),sources=node.count_publishers('/scan'),
                       last=state['last'],no_tf=state['no_tf'],expired=state['expired'],levels=dict(flags),
@@ -538,7 +560,11 @@ def main():
                     help='原固件静止核对，须急停锁定。只读轮速、电池和雷达，六组低速几何检查')
     ap.add_argument('--box-check', choices=('front','right'),
                     help='单方向静止核对，先摆好箱子再启动。正前 25 cm，正右 30 cm。默认 8 秒')
+    ap.add_argument('--wait-aligned', action='store_true',
+                    help='仅配合 --box-check 使用。最多等 20 秒对准纸箱，随后连续计时一次')
     opt=ap.parse_args()
+    if opt.wait_aligned and not opt.box_check:
+        ap.error('--wait-aligned 需要指定 --box-check front 或 right')
     if opt.seconds is None:
         opt.seconds = 8 if opt.box_check else 15
     if opt.box_check:

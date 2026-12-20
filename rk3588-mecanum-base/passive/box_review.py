@@ -53,7 +53,7 @@ def face(msg, mount, axis):
 
 class BoxReview:
     """Diagnostic only. A failed parked review always overrides local target matches."""
-    def __init__(self, direction):
+    def __init__(self, direction, wait_aligned=False):
         self.direction = direction
         self.axis, self.target, self.label = TARGETS[direction]
         self.timed = self.hits = 0
@@ -62,7 +62,29 @@ class BoxReview:
         self.since = self.previous = None
         self.stable = 0.
 
-    def observe(self, msg, mount, stamp_ns, check, timing):
+        self.wait_aligned = wait_aligned
+        self.started = None
+        self.prep_since = self.reference = None
+        self.prep_scans = 0
+        self.simulated = Counter()
+
+    def prepare(self, eligible, stamp_ns, distance, now):
+        # A single start edge. Never seek a better window after timing starts.
+        if self.started is not None:
+            return True
+        gap = self.previous is None or not 40_000_000 <= stamp_ns-self.previous <= 160_000_000
+        if not eligible:
+            self.prep_since = None
+        elif self.prep_since is None or gap or abs(distance-self.reference) > .01:
+            self.prep_since, self.reference = stamp_ns, distance
+        elif stamp_ns-self.prep_since >= 600_000_000:
+            self.started = now
+            print('箱面已对准，正式计时开始。请保持箱子和车不动，等待自动结束。', flush=True)
+            return True
+        self.prep_scans += 1
+        return False
+
+    def observe(self, msg, mount, stamp_ns, check, timing, *, now, mask):
         samples = face(msg, mount, self.axis)
         distance = samples[1]
         probe = check.get('probes', {}).get(self.direction, {}).get('state')
@@ -74,10 +96,20 @@ class BoxReview:
             geometry = 'range'
         else:
             geometry = 'match'
-        hit = (timing and geometry == 'match' and check['status'] == 'observed'
-               and not check['run_flagged'] and probe == 'near')
+        valid = check['status'] == 'observed' and not check['run_flagged']
+        aligned = valid and geometry == 'match'
+        if self.wait_aligned and timing:
+            # Require a quiet static target, not a favourable result. Both
+            # 'near' and 'clear' start the same fixed-length scored interval.
+            timing = self.prepare(aligned and probe in ('near', 'clear'), stamp_ns, distance, now)
+        hit = timing and aligned and probe == 'near'
+        predicted = 'unknown'
+        if valid and mask is not None:
+            bit = 0 if self.direction == 'front' else 2
+            predicted = 'blocked' if not mask & (1 << bit) else 'open'
         if timing:
             self.timed += 1
+            self.simulated[predicted] += 1
             self.hits += int(hit)
             self.states[geometry] += 1
             if distance is not None:
@@ -89,6 +121,7 @@ class BoxReview:
         self.previous = stamp_ns
         self.stable = 0. if self.since is None else (stamp_ns-self.since)*1e-9
         return dict(direction=self.direction, center_m=distance, beams_m=samples,
+                    timed=timing, simulated_pad=predicted,
                     geometry=geometry, probe=probe, matched=hit, stable_s=round(self.stable, 3))
 
     def describe(self, reading):
@@ -96,6 +129,15 @@ class BoxReview:
         cm = '未知' if distance is None else f'{distance*100:.1f} cm'
         label = {'missing':'回波不足', 'unaligned':'检查箱面朝向和居中',
                  'range':'距离超出目标范围', 'match':'距离与朝向符合'}[reading['geometry']]
+        if self.wait_aligned and not reading['timed']:
+            if reading['geometry'] == 'range' and distance < .6:
+                delta = distance-self.target
+                label = f'请只把纸箱向{"雷达靠近" if delta > 0 else "外移"}约 {abs(delta)*100:.1f} cm'
+            elif reading['geometry'] == 'range':
+                label = '目标距离过远，请确认纸箱方向'
+            elif reading['geometry'] == 'match':
+                label = '请退开并保持静止，等程序开始计时'
+            return f'{self.label}轴线距雷达 {cm}，{label}'
         return (f'{self.label}轴线距雷达 {cm}，{label}，'
                 f'连续匹配 {reading["stable_s"]:.1f} 秒')
 
@@ -104,11 +146,16 @@ class BoxReview:
                       self.timed and self.hits >= self.timed*.8 and self.stable >= 2.)
         result['box_ok'] = passed
         result['box'] = dict(direction=self.direction, target_m=self.target,
+                             wait_aligned=self.wait_aligned, prep_scans=self.prep_scans,
+                             simulated_pad=dict(self.simulated),
                              timed_scans=self.timed, matched_scans=self.hits,
                              final_streak_s=round(self.stable, 3), placement=dict(self.states),
                              median_center_m=median(self.distances) if self.distances else None)
         print(f'{self.label}纸箱核对', '通过' if passed else '待复核',
               f'匹配 {self.hits}/{self.timed} 圈，结束前连续匹配 {self.stable:.1f} 秒。', flush=True)
+        if self.timed:
+            print(f'模拟手柄{self.label}方向预计拦截 {self.simulated["blocked"]}/{self.timed} 圈，'
+                  f'未知 {self.simulated["unknown"]} 圈。未读取实际手柄按键，未控制车辆。', flush=True)
         if not result.get('parked_ok'):
             print('静止核对未通过，距离读数仅供定位问题。', flush=True)
         elif not passed:
