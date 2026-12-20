@@ -148,3 +148,118 @@ class BenchLink:
         """Remember only complete successful transmissions, never a local preview."""
         self.expected = ((decision.sequence, decision.mask, now)
                          if decision.packet and decision.reason == 'ok' else None)
+
+
+class LinkCheck:
+    """Two locked, stationary exchanges separated by an observed MCU expiry.
+
+    Each valid reply comes from *new feedback*. Silence never counts as expiry.
+    Only the outer preview can perform I/O. This object cannot create a packet.
+    """
+    REQUIRED = 8
+    HOLD_MS = 360
+    MAX_EXPIRY_MS = 300  # host observation window, not a braking deadline
+
+    def __init__(self):
+        self.phase = 'initial'
+        self.pending = None
+        self.last_tx = None
+        self.last_seq = None
+        self.last_mask = 0
+        self.warmup = [0, 0]
+        self.matches = [0, 0]
+        self.expiry = []
+        self.delays = []
+        self.center_seen = False
+
+    @property
+    def done(self):
+        return self.phase == 'done'
+
+    @property
+    def paused(self):
+        return self.phase in ('pause', 'finish', 'done')
+
+    def before_scan(self, decision):
+        if decision.reason != 'ok':
+            if self.last_tx is not None:
+                raise RuntimeError('联调期间扫描无效，停止回传。原因 '+decision.reason)
+            return False
+        if self.paused:
+            return False
+        if self.pending is not None:
+            raise RuntimeError('下一圈已到，上一个序号仍未收到回执')
+        return True
+
+    def sent(self, decision, now):
+        self.last_tx = now
+        self.pending = (decision.sequence, decision.mask)
+
+    def feedback(self, f):
+        if f.moving or not f.battery or f.code not in (CENTER, NO_PAD):
+            raise RuntimeError('轮速非零、电量为零或手柄未回中，停止联调')
+        self.center_seen |= f.code == CENTER
+        if self.done:
+            return
+        if self.last_tx is None:
+            if f.ready:
+                raise RuntimeError('开始前已有有效位图，请检查是否有其他发送程序')
+            self.last_seq = f.seq
+            return
+
+        age = f.at-self.last_tx
+        if f.ready and f.seq == self.last_seq and f.mask != self.last_mask:
+            raise RuntimeError('同一序号的方向位图发生变化')
+        if self.paused:
+            index = 0 if self.phase == 'pause' else 1
+            if f.seq != self.last_seq:
+                raise RuntimeError('停发期间出现其他序号')
+            if f.ready:
+                if len(self.expiry) > index or age >= self.MAX_EXPIRY_MS:
+                    raise RuntimeError('停发后许可没有按期持续失效')
+                return
+            if len(self.expiry) == index:
+                if age > self.MAX_EXPIRY_MS:
+                    raise RuntimeError('未在观察窗口内确认许可失效')
+                self.expiry.append(round(age, 1))
+            if age >= self.HOLD_MS:
+                self.phase = 'resume' if not index else 'done'
+            return
+
+        index = int(self.phase == 'resume')
+        if self.pending is None:
+            if f.seq != self.last_seq or f.ready != bool(self.matches[index]):
+                raise RuntimeError('位图确认状态意外变化')
+            return
+        seq, mask = self.pending
+        if f.seq != seq:
+            if f.seq != self.last_seq:
+                raise RuntimeError('收到意外的位图序号')
+            return  # feedback was already in flight
+        if not 0 <= age < 160:
+            raise RuntimeError('位图回执超时')
+        if self.warmup[index] < 2:
+            if f.ready:
+                raise RuntimeError('连续三圈之前就出现了有效许可')
+            self.warmup[index] += 1
+        else:
+            if not f.ready or f.mask != mask:
+                raise RuntimeError('STM32 未就绪或回执方向与发送内容不一致')
+            self.matches[index] += 1
+            self.delays.append(round(age, 1))
+        self.pending = None
+        self.last_seq = seq
+        self.last_mask = f.mask
+        if self.matches[index] == self.REQUIRED:
+            self.phase = 'finish' if index else 'pause'
+
+    def status(self):
+        name = {'initial':'首次连续确认', 'pause':'暂停发送，等待许可失效',
+                'resume':'恢复后连续确认', 'finish':'停止发送，等待最终失效',
+                'done':'已确认最终失效'}[self.phase]
+        return f'{name}  首轮 {self.matches[0]}/{self.REQUIRED}  恢复 {self.matches[1]}/{self.REQUIRED}'
+
+    def report(self):
+        return dict(passed=self.done, phase=self.phase, warmup=self.warmup,
+                    matched=self.matches, center_seen=self.center_seen,
+                    tx_to_ack_ms=self.delays, last_tx_to_not_ready_ms=self.expiry)

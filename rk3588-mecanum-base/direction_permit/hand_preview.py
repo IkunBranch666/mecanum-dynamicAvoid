@@ -10,7 +10,7 @@ import signal
 import tempfile
 import time
 
-from .bench import BenchLink, NO_PAD, CONFLICT, CENTER
+from .bench import BenchLink, LinkCheck, NO_PAD, CONFLICT, CENTER
 
 DIRECTIONS = ('前', '右前', '右', '右后', '后', '左后', '左', '左前', '原地旋转', '混合方向')
 SPECIAL = {NO_PAD: '未收到有效手柄输入', CONFLICT: '双通道冲突', CENTER: '回中'}
@@ -25,6 +25,7 @@ class Preview:
     def __init__(self, fd, exchange=False):
         self.fd = fd
         self.exchange = exchange
+        self.check = None
         self.link = BenchLink()
         self.sent = self.acks = self.scans = self.vetoes = self.usable = 0
         self.last_ack = None
@@ -38,10 +39,22 @@ class Preview:
             if not chunk:
                 raise ConnectionError('串口已断开')
             now = clock()
+            streak, valid = self.link.streak, self.link.valid
             self.link.feed(chunk, now)
+            f = self.link.last
+            if self.exchange and f and (f.moving or not f.battery):
+                raise RuntimeError('检测到非零轮速或电量为零，停止回传')
+            if self.check:
+                if self.check.last_tx is not None and (
+                        not f or self.link.streak < streak or self.link.streak > streak+1):
+                    raise RuntimeError('锁定反馈损坏、丢帧或积压，停止回传')
+                if f and self.link.valid != valid:
+                    self.check.feedback(f)
             if self.link.confirmed(now) and self.link.last.seq != self.last_ack:
                 self.last_ack = self.link.last.seq
                 self.acks += 1
+        if self.check and self.check.last_tx is not None and not self.link.fresh(clock()):
+            raise RuntimeError('串口反馈超时，不能据此确认许可失效')
 
     def scan(self, msg, now, ros_ns, sources, clock=monotonic_ms):
         self.scans += 1
@@ -50,6 +63,8 @@ class Preview:
         self.local = d.mask if d.reason == 'ok' else None
         self.usable += int(self.local is not None)
         self.last_scan = now
+        if self.check and not self.check.before_scan(d):
+            return
         if not self.exchange or not d.packet:
             return
         b = d.packet
@@ -65,10 +80,14 @@ class Preview:
                 or select.select([self.fd], [], [], 0)[0]):
             self.link.reset()
             self.last_reason = 'late_or_pending_feedback'
+            if self.check and self.check.last_tx is not None:
+                raise RuntimeError('位图已超时或存在待读反馈，停止本轮')
             return
         if os.write(self.fd, b) != len(b):
             raise ConnectionError('许可包未完整写出，结束本轮')
         self.link.record_send(d, current)
+        if self.check:
+            self.check.sent(d, current)
         self.sent += 1
         self.vetoes += int(d.reason != 'ok')
 
@@ -78,6 +97,8 @@ class Preview:
             return '等专用锁定反馈，未识别到 NO_PWM 固件或反馈中断'
         label = SPECIAL[f.code] if f.code in SPECIAL else DIRECTIONS[f.code]
         text = f'急停锁定  电量 {f.battery}%  手柄 {label}'
+        if self.check:
+            return text+'  '+self.check.status()
         if f.channel and f.code != CENTER:
             text += f' (ID {f.channel})'
         if self.last_scan is None or now-self.last_scan >= 160 or self.local is None:
@@ -114,11 +135,15 @@ def main():
     ap.add_argument('--exchange-locked', action='store_true',
                     help='仅向持续急停锁定的 NP 实验固件返回方向位图，禁止真车运动')
     modes = ap.add_mutually_exclusive_group()
+    modes.add_argument('--verify-link', action='store_true',
+                       help='配合 --exchange-locked 验证连续回执、停发失效及恢复，仅限电机已断开的独立台架')
     modes.add_argument('--replay', action='store_true',
                        help='回放已存前方和右侧扫描，模拟按键，不开串口、不启动雷达')
     modes.add_argument('--replay-stm32', action='store_true',
                        help='仅限物理断开电机的 NO_PWM 台架。只读 STM32 真实按键并回放已存扫描')
     opt = ap.parse_args()
+    if opt.verify_link and not opt.exchange_locked:
+        ap.error('仅对已断开全部电机的 NO_PWM 台架显式使用 --exchange-locked --verify-link')
     if opt.exchange_locked and (opt.replay or opt.replay_stm32):
         ap.error('历史回放禁止回传方向位图')
     if os.environ.get('C26_PREVIEW_DOMAIN') != '96' or os.environ.get('ROS_DOMAIN_ID') != '96':
@@ -130,7 +155,8 @@ def main():
     from hardware.rf4_uart import serial_port, DEFAULT_PORT
     from passive.lidar_runtime import ROOT, start_lidar, thermal, on_stop
     out = Path(tempfile.mkdtemp(dir=ROOT/'.run', prefix='hand_'))
-    stats = dict(exchange=opt.exchange_locked, temperatures_c=[])
+    stats = dict(exchange=opt.exchange_locked, temperatures_c=[], completed=False,
+                 motion_output=False, verify_link=opt.verify_link)
     print('请确认电机已物理断开，保持回中。正在核验专用锁定反馈。', '仅回传方向位图' if opt.exchange_locked else '串口只读', out, flush=True)
     with ExitStack() as stack:
         stats['temperatures_c'].append(thermal()[0])
@@ -140,22 +166,41 @@ def main():
         signal.signal(signal.SIGINT, on_stop)
         node = rclpy.create_node('c26_locked_preview')
         stack.callback(node.destroy_node)
-        fd = stack.enter_context(serial_port(DEFAULT_PORT, writable=opt.exchange_locked))
-        preview = Preview(fd)
-        subscribe(node, preview)
+        # Check the device read-only first, then recheck after reopening.
+        initial = stack.enter_context(ExitStack())
+        preview = Preview(initial.enter_context(serial_port(DEFAULT_PORT, writable=False)))
         def check_nodes():
             if node.count_publishers('/cmd_vel') or node.count_subscribers('/cmd_vel'):
                 raise RuntimeError('发现运动节点，停止联调')
         try:
-            start = time.monotonic()
-            while time.monotonic()-start < 1.2:
-                preview.poll()
-                rclpy.spin_once(node, timeout_sec=.005)
-            check_nodes()
-            if node.count_publishers('/scan'):
-                raise RuntimeError('发现已有扫描源，请勿重复启动')
-            if not preview.link.fresh(monotonic_ms()) or preview.link.streak < 3:
-                raise RuntimeError('未识别专用锁定固件。保留原固件时请用 passive/observe.sh --shadow')
+            def identify(seconds):
+                start = time.monotonic()
+                while time.monotonic()-start < seconds:
+                    preview.poll()
+                    rclpy.spin_once(node, timeout_sec=.005)
+                check_nodes()
+                if node.count_publishers('/scan'):
+                    raise RuntimeError('发现已有扫描源，请勿重复启动')
+                f = preview.link.fresh(monotonic_ms())
+                if not f or preview.link.streak < 8:
+                    raise RuntimeError('未识别连续 48 字节 NO_PWM 锁定反馈，保持回中。原固件仅支持被动观察')
+                if opt.exchange_locked and (f.moving or not f.battery or f.ready):
+                    raise RuntimeError('请确认轮速为零、电池有效且无其他程序回传位图')
+                if opt.verify_link and f.code not in (CENTER, NO_PAD):
+                    raise RuntimeError('请保持手柄回中')
+                stats['temperatures_c'].append(thermal()[0])
+                return f
+
+            identify(1.2)
+            if opt.exchange_locked:
+                initial.close()
+                preview = Preview(stack.enter_context(serial_port(DEFAULT_PORT, writable=True)))
+                f = identify(.6)
+                preview.link.encoder.seq = f.seq
+                if opt.verify_link:
+                    preview.check = LinkCheck()
+                    preview.check.feedback(f)
+            subscribe(node, preview)
             driver = start_lidar(stack, out)
             preview.exchange = opt.exchange_locked
             begin = next_check = next_print = time.monotonic()
@@ -172,18 +217,34 @@ def main():
                     temp, _ = thermal()
                     stats['temperatures_c'].append(temp)
                     next_check = now+.5
+                if preview.check and preview.check.done:
+                    break
                 if now >= next_print:
                     print(f'{temp:.1f} °C  '+preview.describe(monotonic_ms()), flush=True)
                     next_print = now+.22
+            if preview.check and not preview.check.done:
+                raise RuntimeError('未完成双向确认，当前阶段 '+preview.check.status())
             if (not preview.usable or not preview.link.fresh(monotonic_ms())
                     or opt.exchange_locked and not preview.acks):
                 raise RuntimeError('本轮没有可核对的扫描或确认')
+            stats['temperatures_c'].append(thermal()[0])
+            stats['completed'] = True
+        except (Exception, KeyboardInterrupt) as exc:
+            stats['error'] = str(exc) or '用户中断'
+            raise
         finally:
+            preview.exchange = False
+            if preview.check:
+                stats['link'] = preview.check.report()
+                stats['link']['passed'] = stats['completed'] and preview.check.done
             stats.update(valid=preview.link.valid, invalid=preview.link.invalid, gaps=preview.link.breaks,
                          scans=preview.scans, usable=preview.usable, bitmap_tx=preview.sent, invalidations=preview.vetoes,
                          acknowledgements=preview.acks, last_reason=preview.last_reason)
-            (out/'summary.json').write_text(json.dumps(stats, indent=2)+'\n')
+            (out/'summary.json').write_text(json.dumps(stats, ensure_ascii=False, indent=2)+'\n', encoding='utf8')
             print('有效反馈', preview.link.valid, '发送位图', preview.sent, '确认', preview.acks, flush=True)
+            if opt.verify_link:
+                print('静止通信核对', '通过' if stats['completed'] else '未通过', '未进行实车制动测试。', flush=True)
+                print(out/'summary.json', flush=True)
 
 
 if __name__ == '__main__':
