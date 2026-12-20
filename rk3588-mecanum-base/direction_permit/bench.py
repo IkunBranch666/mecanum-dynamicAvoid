@@ -22,6 +22,7 @@ class Sample:
     mask: int
     seq: int
     battery: int
+    moving: bool = False
 
 
 def decode(data, now):
@@ -43,7 +44,7 @@ def decode(data, now):
     if mask > 0x3ff or (not ready and mask):
         return None
     return Sample(int.from_bytes(data[29:32], 'big') & 0xfffff, now, code, channel,
-                  ready, mask, int.from_bytes(data[44:46], 'big'), data[32])
+                  ready, mask, int.from_bytes(data[44:46], 'big'), data[32], any(data[14:20]))
 
 
 class BenchLink:

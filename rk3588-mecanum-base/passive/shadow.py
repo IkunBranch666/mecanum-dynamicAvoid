@@ -86,7 +86,11 @@ class DirectionView:
         if reason != 'ok':
             self.invalidate(reason)
             return
-        self.since = now-age
+        self.accept_mask(mask, now-age)
+
+    def accept_mask(self, mask, since):
+        """Apply one valid sample to the local preview, including its neutral latch."""
+        self.since = since
         self.good = min(3, self.good + 1)
         self.reason = 'warmup' if self.good < 3 else 'ok'
         if self.good == 3:

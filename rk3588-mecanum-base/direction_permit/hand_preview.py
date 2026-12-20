@@ -109,19 +109,29 @@ def subscribe(node, preview, topic='/scan'):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='专用 NO_PWM 固件静止联调，默认只读')
+    ap = argparse.ArgumentParser(description='N10P 历史回放或 NO_PWM 台架静止联调，默认只读', allow_abbrev=False)
     ap.add_argument('--seconds', type=int, default=20, choices=range(5, 121), metavar='5..120')
     ap.add_argument('--exchange-locked', action='store_true',
                     help='仅向持续急停锁定的 NP 实验固件返回方向位图，禁止真车运动')
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument('--replay', action='store_true',
+                       help='回放已存前方和右侧扫描，模拟按键，不开串口、不启动雷达')
+    modes.add_argument('--replay-stm32', action='store_true',
+                       help='仅限物理断开电机的 NO_PWM 台架。只读 STM32 真实按键并回放已存扫描')
     opt = ap.parse_args()
+    if opt.exchange_locked and (opt.replay or opt.replay_stm32):
+        ap.error('历史回放禁止回传方向位图')
     if os.environ.get('C26_PREVIEW_DOMAIN') != '96' or os.environ.get('ROS_DOMAIN_ID') != '96':
         ap.error('请使用 bash hand_preview.sh')
+    if opt.replay or opt.replay_stm32:
+        from .pad_replay import run
+        return run(opt.seconds, opt.replay_stm32)
     import rclpy
     from hardware.rf4_uart import serial_port, DEFAULT_PORT
     from passive.lidar_runtime import ROOT, start_lidar, thermal, on_stop
     out = Path(tempfile.mkdtemp(dir=ROOT/'.run', prefix='hand_'))
     stats = dict(exchange=opt.exchange_locked, temperatures_c=[])
-    print('静止观察，电机 PWM 禁用。', '仅回传方向位图' if opt.exchange_locked else '串口只读', out, flush=True)
+    print('请确认电机已物理断开，保持回中。正在核验专用锁定反馈。', '仅回传方向位图' if opt.exchange_locked else '串口只读', out, flush=True)
     with ExitStack() as stack:
         stats['temperatures_c'].append(thermal()[0])
         rclpy.init(args=[])
@@ -180,6 +190,6 @@ if __name__ == '__main__':
     try:
         main()
     except KeyboardInterrupt:
-        pass
-    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(130)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         raise SystemExit(str(exc))
