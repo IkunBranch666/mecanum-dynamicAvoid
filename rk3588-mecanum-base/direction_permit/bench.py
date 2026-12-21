@@ -1,5 +1,6 @@
 """Bench link for a locked C26. No serial imports, velocity or arm messages."""
 from binascii import crc_hqx
+from collections import Counter
 from dataclasses import dataclass
 import math
 from .permit import Decision, PermitEncoder, SYNC
@@ -10,6 +11,7 @@ NO_PAD, CENTER, CONFLICT = 255, 254, 253
 # This is a nominal bench estimate, not a measured upper bound on sensor delay.
 SWEEP_MS = 105
 RX_FRESH_MS = 65
+MIN_OBSERVATION_MS = 5
 
 
 @dataclass(frozen=True)
@@ -49,7 +51,13 @@ def decode(data, now):
 
 class BenchLink:
     """Require live, ordered, locked records. An incompatible prefix cancels TX."""
-    def __init__(self):
+    def __init__(self, *, group_pairs=False):
+        self.group_pairs = group_pairs
+        self.batch = []
+        self.reasons = Counter()
+        self.epoch = self.pairs = self.partial_reads = 0
+        self.longest_ms = 0.
+        self.last_reset = None
         self.buffer = bytearray()
         self.encoder = PermitEncoder()
         self.last_stamp = None
@@ -57,7 +65,13 @@ class BenchLink:
         self.valid = self.invalid = self.breaks = 0
         self.reset()
 
-    def reset(self):
+    def reset(self, reason=None):
+        self.epoch += 1
+        if reason:
+            self.last_reset = reason
+            self.reasons[reason] += 1
+        self.observed_at = None
+        self.paired = False
         self.last = self.expected = None
         self.since = None
         self.streak = 0
@@ -66,48 +80,84 @@ class BenchLink:
         self.encoder.parser.raw.clear()
 
     def feed(self, data, now):
+        self.batch.clear()
         self.buffer.extend(data)
         while self.buffer:
+            if len(self.buffer) == 1 and self.buffer[0] == SYNC[0]:
+                self.partial_reads += 1
+                return
             p = self.buffer.find(SYNC)
             if p != 0:
-                self.reset()
+                self.reset('sync' if not self.last_reset or self.last is not None else None)
                 if p < 0:
                     self.buffer[:] = self.buffer[-1:] if self.buffer[-1] == 0xaa else b''
                     return
                 del self.buffer[:p]
             if len(self.buffer) < 36:
+                self.partial_reads += 1
                 return
             if self.buffer[33] not in (0xfc, 0xfd) or self.buffer[35] != 0x7d:
                 self.invalid += 1
-                self.reset()
+                self.reset('status_or_trailer')
                 del self.buffer[0]
                 continue
             if len(self.buffer) < 48:
+                self.partial_reads += 1
                 return
             b = bytes(self.buffer[:48])
             f = decode(b, now)
             if f is None:
                 self.invalid += 1
-                self.reset()
+                self.reset('record_check')
                 del self.buffer[0]
                 continue
             del self.buffer[:48]
-            if self.last is not None and (f.token != (self.last.token+1) & 0xfffff
-                    or not 5 <= now-self.last.at < RX_FRESH_MS):
-                # A burst of buffered records does not establish a live clock.
-                self.breaks += 1
-                self.reset()
-            if self.last is None:
-                self.since = now
+            # A USB read can end halfway through a record or deliver a pair.
+            # Check both tokens and states. A pair earns ONE observation only:
+            # no invented timestamps, extra streak credit or timeout extension.
+            joined = False
+            if self.last is not None:
+                dt = now-self.observed_at
+                self.longest_ms = max(self.longest_ms, dt)
+                reason = None
+                if f.token != (self.last.token+1) & 0xfffff:
+                    reason = 'token_jump'
+                elif dt < 0 or dt >= RX_FRESH_MS:
+                    reason = 'rx_interval'
+                elif dt < MIN_OBSERVATION_MS:
+                    if self.group_pairs and not self.paired:
+                        joined = True
+                    else:
+                        reason = 'burst'
+                if reason:
+                    self.breaks += 1
+                    self.reset(reason)
+            if joined:
+                self.pairs += 1
+                self.paired = True
+                # Retain only the latest fully checked token from this group.
+                if self.encoder.recent and self.encoder.recent[-1].token == self.last.token:
+                    self.encoder.recent.pop()
+            else:
+                if self.last is None:
+                    self.since = now
+                self.observed_at = now
+                self.paired = False
+                self.streak += 1
+            self.batch.append(f)
             self.last = f
             self.valid += 1
-            self.streak += 1
             self.encoder.feed_feedback(b[:36], now)
 
     def fresh(self, now):
-        if self.last is not None and not 0 <= now-self.last.at < RX_FRESH_MS:
-            self.reset()
+        if self.last is not None and not 0 <= now-self.observed_at < RX_FRESH_MS:
+            self.reset('stale_feedback')
         return self.last
+
+    def diagnostics(self):
+        return dict(partial_reads=self.partial_reads, grouped_pairs=self.pairs,
+                    buffered_bytes=len(self.buffer), longest_interval_ms=round(self.longest_ms, 2),
+                    resets=dict(self.reasons), last_reset=self.last_reset, streak=self.streak)
 
     def confirmed(self, now):
         f = self.fresh(now)
@@ -117,8 +167,12 @@ class BenchLink:
     def scan(self, msg, now, ros_ns, sources):
         """now is monotonic milliseconds. ros_ns is an adjacent clock reading."""
         f = self.fresh(now)
-        if (not f or self.buffer or self.streak < 3 or now-self.since < 130):
-            return Decision(b'', 'waiting_for_locked_bench', 0, self.encoder.seq)
+        if not f:
+            return Decision(b'', 'no_fresh_feedback', 0, self.encoder.seq)
+        if self.buffer:
+            return Decision(b'', 'partial_feedback', 0, self.encoder.seq)
+        if self.streak < 3 or now-self.since < 130:
+            return Decision(b'', 'feedback_warmup', 0, self.encoder.seq)
         stamp = msg.header.stamp.sec*1000000000 + msg.header.stamp.nanosec
         delay = (ros_ns-stamp)*1.e-6
         period = None if self.last_stamp is None else (stamp-self.last_stamp)*1.e-6

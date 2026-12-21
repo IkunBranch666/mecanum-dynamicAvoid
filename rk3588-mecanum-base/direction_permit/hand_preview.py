@@ -13,6 +13,8 @@ import time
 from .bench import BenchLink, LinkCheck, NO_PAD, CONFLICT, CENTER
 
 DIRECTIONS = ('前', '右前', '右', '右后', '后', '左后', '左', '左前', '原地旋转', '混合方向')
+SEND_BUDGET_MS = 15
+PARTIAL_WAIT_MS = 8
 SPECIAL = {NO_PAD: '未收到有效手柄输入', CONFLICT: '双通道冲突', CENTER: '回中'}
 
 
@@ -26,7 +28,9 @@ class Preview:
         self.fd = fd
         self.exchange = exchange
         self.check = None
-        self.link = BenchLink()
+        self.link = BenchLink(group_pairs=True)
+        self.partial_waits = self.completed_waits = self.compute_arrivals = 0
+        self.max_prepare_ms = 0.
         self.sent = self.acks = self.scans = self.vetoes = self.usable = 0
         self.last_ack = None
         self.last_reason = 'waiting'
@@ -39,16 +43,14 @@ class Preview:
             if not chunk:
                 raise ConnectionError('串口已断开')
             now = clock()
-            streak, valid = self.link.streak, self.link.valid
+            epoch = self.link.epoch
             self.link.feed(chunk, now)
-            f = self.link.last
-            if self.exchange and f and (f.moving or not f.battery):
-                raise RuntimeError('检测到非零轮速或电量为零，停止回传')
-            if self.check:
-                if self.check.last_tx is not None and (
-                        not f or self.link.streak < streak or self.link.streak > streak+1):
-                    raise RuntimeError('锁定反馈损坏、丢帧或积压，停止回传')
-                if f and self.link.valid != valid:
+            if self.check and self.check.last_tx is not None and self.link.epoch != epoch:
+                raise RuntimeError('锁定反馈连续性中断，停止回传。原因 '+str(self.link.last_reset))
+            for f in self.link.batch:
+                if self.exchange and (f.moving or not f.battery):
+                    raise RuntimeError('检测到非零轮速或电量为零，停止回传')
+                if self.check:
                     self.check.feedback(f)
             if self.link.confirmed(now) and self.link.last.seq != self.last_ack:
                 self.last_ack = self.link.last.seq
@@ -56,13 +58,56 @@ class Preview:
         if self.check and self.check.last_tx is not None and not self.link.fresh(clock()):
             raise RuntimeError('串口反馈超时，不能据此确认许可失效')
 
+    def _drain(self, start, clock):
+        """Finish an in-flight record without extending the scan deadline."""
+        waiting = False
+        end = min(start+SEND_BUDGET_MS, clock()+PARTIAL_WAIT_MS)
+        while True:
+            remaining = end-clock()
+            if self.link.buffer and not waiting:
+                waiting = True
+                self.partial_waits += 1
+            timeout = max(0., remaining*.001) if self.link.buffer else 0.
+            if not select.select([self.fd], [], [], timeout)[0]:
+                if self.link.buffer:
+                    return 'partial_feedback_timeout'
+                if waiting:
+                    self.completed_waits += 1
+                return None
+            if remaining <= 0:
+                return 'rx_backlog'
+            self.poll(clock)
+
+    def _cancel(self, reason):
+        self.local = None
+        self.last_reason = reason
+        pending = len(self.link.buffer)
+        self.link.reset(reason)
+        if self.check and self.check.last_tx is not None:
+            raise RuntimeError(f'停止回传。原因 {reason}，待拼接 {pending}/48 字节')
+
+    def diagnostics(self):
+        return dict(**self.link.diagnostics(), partial_waits=self.partial_waits,
+                    completed_waits=self.completed_waits, arrivals_during_compute=self.compute_arrivals,
+                    max_prepare_ms=round(self.max_prepare_ms, 2))
+
     def scan(self, msg, now, ros_ns, sources, clock=monotonic_ms):
         self.scans += 1
-        d = self.link.scan(msg, now, ros_ns, sources)
+        self.last_scan = now
+        # poll() may have returned just the prefix. A partial record is never
+        # permission to use an older lock state, even during a healthy run.
+        if self.exchange:
+            reason = self._drain(now, clock)
+            if reason:
+                return self._cancel(reason)
+        at = clock() if self.exchange else now
+        if not 0 <= at-now < SEND_BUDGET_MS:
+            return self._cancel('prepare_deadline')
+        epoch = self.link.epoch
+        d = self.link.scan(msg, at, ros_ns+round((at-now)*1e6), sources)
         self.last_reason = d.reason
         self.local = d.mask if d.reason == 'ok' else None
         self.usable += int(self.local is not None)
-        self.last_scan = now
         if self.check and not self.check.before_scan(d):
             return
         if not self.exchange or not d.packet:
@@ -75,14 +120,26 @@ class Preview:
                 or d.mask & ~0x03ff or crc_hqx(b[:12], 0xffff) != int.from_bytes(b[12:14], 'big')
                 or sum(b[:14]) & 255 != b[14]):
             raise ValueError('方向许可包校验失败')
+        # Geometry can overlap the next 48-byte feedback. Consume and validate
+        # it now, including any unsafe state, before writing the original decision.
+        count = self.link.valid
+        reason = self._drain(now, clock)
+        self.compute_arrivals += self.link.valid-count
         current = clock()
-        if (not self.link.fresh(current) or not 0 <= current-now < 15
-                or select.select([self.fd], [], [], 0)[0]):
-            self.link.reset()
-            self.last_reason = 'late_or_pending_feedback'
-            if self.check and self.check.last_tx is not None:
-                raise RuntimeError('位图已超时或存在待读反馈，停止本轮')
-            return
+        elapsed = current-now
+        self.max_prepare_ms = max(self.max_prepare_ms, elapsed)
+        if reason:
+            return self._cancel(reason)
+        if not 0 <= elapsed < SEND_BUDGET_MS:
+            return self._cancel('prepare_deadline')
+        if self.link.epoch != epoch or not self.link.fresh(current) or self.link.buffer:
+            return self._cancel('feedback_changed')
+        if d.reason == 'ok':
+            stamp = msg.header.stamp.sec*1_000_000_000 + msg.header.stamp.nanosec
+            if (ros_ns-stamp)*1.e-6+elapsed >= 55:
+                return self._cancel('scan_too_old_before_send')
+        if select.select([self.fd], [], [], 0)[0]:
+            return self._cancel('new_feedback_before_send')
         if os.write(self.fd, b) != len(b):
             raise ConnectionError('许可包未完整写出，结束本轮')
         self.link.record_send(d, current)
@@ -206,7 +263,7 @@ def main():
             begin = next_check = next_print = time.monotonic()
             while time.monotonic()-begin < opt.seconds:
                 preview.poll()
-                rclpy.spin_once(node, timeout_sec=.005)
+                rclpy.spin_once(node, timeout_sec=.001 if preview.exchange else .005)
                 now = time.monotonic()
                 if driver.poll() is not None:
                     raise RuntimeError('雷达驱动退出')
@@ -237,12 +294,16 @@ def main():
             if preview.check:
                 stats['link'] = preview.check.report()
                 stats['link']['passed'] = stats['completed'] and preview.check.done
-            stats.update(valid=preview.link.valid, invalid=preview.link.invalid, gaps=preview.link.breaks,
+            stats.update(uart=preview.diagnostics(), valid=preview.link.valid, invalid=preview.link.invalid, gaps=preview.link.breaks,
                          scans=preview.scans, usable=preview.usable, bitmap_tx=preview.sent, invalidations=preview.vetoes,
                          acknowledgements=preview.acks, last_reason=preview.last_reason)
             (out/'summary.json').write_text(json.dumps(stats, ensure_ascii=False, indent=2)+'\n', encoding='utf8')
             print('有效反馈', preview.link.valid, '发送位图', preview.sent, '确认', preview.acks, flush=True)
             if opt.verify_link:
+                if preview.check:
+                    print('预热', preview.check.warmup, '连续确认', preview.check.matches,
+                          '分包收齐', preview.completed_waits, '/', preview.partial_waits,
+                          '合并双帧', preview.link.pairs, '异常', dict(preview.link.reasons), flush=True)
                 print('静止通信核对', '通过' if stats['completed'] else '未通过', '未进行实车制动测试。', flush=True)
                 print(out/'summary.json', flush=True)
 
