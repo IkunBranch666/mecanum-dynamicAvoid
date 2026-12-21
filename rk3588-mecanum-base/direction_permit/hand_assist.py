@@ -1,6 +1,7 @@
 """Explicit HA v2 profile. No velocity, unlock or ROS command channel."""
 import argparse
 from binascii import crc_hqx
+from collections import deque
 from contextlib import ExitStack
 import json
 import os
@@ -24,6 +25,8 @@ class HandAssist(Preview):
         self.last_tx_ms = None
         self.arm_seen = False
         self.blocked_reports = 0
+        self.feedback_tail = deque(maxlen=64)
+        self.feedback_stop = None
 
     def preflight(self, now):
         f = self.link.fresh(now)
@@ -38,11 +41,27 @@ class HandAssist(Preview):
         self.link.encoder.seq = self.confirmed_seq = f.seq
         self.exchange = True
 
+    def _stop(self, reason, message):
+        self.feedback_stop = reason
+        raise RuntimeError(message)
+
     def validate_feedback(self, f):
-        if not f.battery or f.code in (NO_PAD, CONFLICT):
-            raise RuntimeError('电量无效、手柄断联或通道冲突')
-        if f.locked and (self.arm_seen or f.moving):
-            raise RuntimeError('已重新锁定或锁定时轮速非零，结束本轮')
+        # HA v2 clears the pad snapshot when the MCU latches. FF alone
+        # cannot identify a USB disconnect, a Y press or an encoder stall.
+        self.feedback_tail.append(f)
+        if f.locked and self.arm_seen:
+            detail = '，该帧无有效手柄输入' if f.code == NO_PAD else ''
+            if f.moving:
+                detail += '，锁定帧仍有非零速度反馈'
+            self._stop('relocked', f'STM32 已重新锁定，电量 {f.battery}%{detail}。HA v2 未上报锁定原因')
+        if not f.battery:
+            self._stop('zero_battery', 'STM32 回传电量为 0%，停止本轮')
+        if f.code == NO_PAD:
+            self._stop('no_pad', '本帧无有效手柄输入，停止本轮')
+        if f.code == CONFLICT:
+            self._stop('pad_conflict', '两个手柄通道同时有方向输入，停止本轮')
+        if f.locked and f.moving:
+            self._stop('locked_motion', '急停锁定时收到非零速度反馈，停止本轮')
         if not self.exchange:
             if not f.locked or f.ready:
                 raise RuntimeError('只读检查期间出现解锁或其他许可源')
@@ -99,6 +118,18 @@ class HandAssist(Preview):
             self.last_tx_ms = self.pending[2]
         elif self.sent:
             raise RuntimeError('未能连续更新方向许可，结束本轮')
+
+    def feedback_report(self):
+        """Render only after exchange has stopped. Times are host observations."""
+        if not self.feedback_tail:
+            return dict(feedback_stop=self.feedback_stop, last_feedback=None, feedback_tail=[])
+        last = self.feedback_tail[-1]
+        rows = [dict(ms_before_last=round(last.at-f.at, 2), token=f.token,
+                     code=f.code, pad=SPECIAL[f.code] if f.code in SPECIAL else DIRECTIONS[f.code],
+                     channel=f.channel, locked=f.locked, gate=f.gate, ready=f.ready,
+                     mask=f.mask, seq=f.seq, battery=f.battery, moving=f.moving)
+                for f in self.feedback_tail]
+        return dict(feedback_stop=self.feedback_stop, last_feedback=rows[-1], feedback_tail=rows)
 
     def describe(self, now):
         f = self.link.fresh(now)
@@ -186,12 +217,18 @@ def main():
             raise
         finally:
             preview.exchange = False
+            stats.update(preview.feedback_report())
             stats.update(uart=preview.diagnostics(), valid=preview.link.valid,
                          invalid=preview.link.invalid, scans=preview.scans, usable=preview.usable,
                          bitmap_tx=preview.sent, acknowledgements=preview.acks,
                          arm_seen=preview.arm_seen, blocked_reports=preview.blocked_reports,
                          last_reason=preview.last_reason)
             (out/'summary.json').write_text(json.dumps(stats, ensure_ascii=False, indent=2)+'\n', encoding='utf8')
+            if stats['last_feedback'] and not stats['completed']:
+                f = stats['last_feedback']
+                print('末次有效反馈', '锁定' if f['locked'] else '未锁定',
+                      '电量', str(f['battery'])+'%', '手柄', f['pad'],
+                      '车体速度', '非零' if f['moving'] else '零', flush=True)
             print('已结束，发送位图', preview.sent, '有效扫描', preview.usable, '确认', preview.acks,
                   '曾解锁', preview.arm_seen, out/'summary.json', flush=True)
 
