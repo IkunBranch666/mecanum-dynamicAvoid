@@ -21,7 +21,7 @@ typedef enum {
 
 ChassisMotionState Chassis_GetMotionState(void);
 void Chassis_LatchEmergencyStop(void);
-void Chassis_ReleaseEmergencyStop(void);
+bool Chassis_ReleaseEmergencyStop(void);
 bool Chassis_AllowSerialControl(void);
 
 void Chassis_SetTargetVelocity(int16_t forward_mm_s, int16_t left_mm_s, int16_t yaw_mrad_s);

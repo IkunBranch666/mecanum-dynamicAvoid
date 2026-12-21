@@ -86,6 +86,26 @@ static bool ready_locked(uint32_t now)
     return gate.streak >= REQUIRED_SCANS;
 }
 
+bool Permit_Ready(void)
+{
+    const uint32_t irq = enter();
+    const bool ready = ready_locked(HAL_GetTick());
+    __set_PRIMASK(irq);
+    return ready;
+}
+
+/* A local release gesture is followed by a separate neutral HID report. */
+bool Permit_BeginHand(void)
+{
+    const uint32_t irq = enter();
+    const uint32_t now = HAL_GetTick();
+    const bool ready = ready_locked(now);
+    if (ready)
+        wait_locked(now, false);
+    __set_PRIMASK(irq);
+    return ready;
+}
+
 /* Diagnostic pad input is never a velocity target or an arming condition.
  * Twin receivers emit neutral reports on the unused channel as well. */
 typedef struct {
@@ -154,11 +174,11 @@ void Permit_Issue(uint8_t feedback[3], uint8_t trailer[PAD_TRAILER_SIZE])
         | (gate.denied ? PERMIT_DENIED : 0U) | (gate.following ? PERMIT_FOLLOW : 0U));
     feedback[1] = (uint8_t)(id >> 8);
     feedback[2] = (uint8_t)id;
-    /* NP = no motor PWM. The checksum of the complete record follows. */
-    trailer[0] = 'N';
-    trailer[1] = 'P';
+    /* HA v2 is deliberately incompatible with NP v1 (no motor PWM). */
+    trailer[0] = 'H';
+    trailer[1] = 'A';
     trailer[2] = PAD_TRAILER_SIZE;
-    trailer[3] = 1U;
+    trailer[3] = PERMIT_VERSION;
     pad_snapshot_locked(now, trailer + 4);
     const uint16_t mask = ready ? gate.directions : 0U;
     trailer[6] = (uint8_t)(mask >> 8);
@@ -174,7 +194,7 @@ void Permit_Receive(const uint8_t f[PERMIT_SIZE])
     const uint32_t id = ((uint32_t)f[5] << 16) | be16(f + 6);
     const uint16_t seq = be16(f + 8);
     const uint16_t bits = be16(f + 10);
-    if (f[4] != 1U || id > TOKEN_MASK || (bits & ~DIRECTION_BITS) != VALID_BIT
+    if (f[4] != PERMIT_VERSION || id > TOKEN_MASK || (bits & ~DIRECTION_BITS) != VALID_BIT
         || Permit_Crc16(f, 12U) != be16(f + 12)) {
         Permit_Revoke();
         return;

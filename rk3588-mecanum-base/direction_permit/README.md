@@ -1,6 +1,6 @@
 # 手柄与 N10P 静止核对
 
-本分支与 [C26_hand_preview_NO_PWM](../../stm32f407-mecanum-base/README.md) 配对。实车仍使用原固件时，请沿用 `passive/observe.sh --shadow`。原固件缺少手柄方向和确认字段，专用入口识别不到完整反馈会停止。不要在现有可行驶底盘上用按键试探是否装对了固件。
+以下仅适用于旧的 [C26_hand_preview_NO_PWM](https://github.com/IkunBranch666/mecanum-dynamicAvoid/tree/feature/hand-lidar-permit/stm32f407-mecanum-base) 和 hand_preview.sh。使用本分支的 HA v2 固件时，请先看[新版只读入口](../README.md)。实车仍使用原固件时，请沿用 `passive/observe.sh --shadow`。原固件缺少手柄方向和确认字段，专用入口识别不到完整反馈会停止。不要在现有可行驶底盘上用按键试探是否装对了固件。
 
 ## 用已有记录回放
 

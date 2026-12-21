@@ -56,9 +56,7 @@ static bool pending_legacy_layout;
 
 typedef enum {
     ARM_NO_CHANGE,
-    ARM_HAND_CONTROL,
-    ARM_SERIAL_CONTROL,
-    ARM_SERIAL_NEEDS_IDLE
+    ARM_HAND_CONTROL
 } ArmResult;
 
 typedef struct {
@@ -266,8 +264,8 @@ void Gamepad_ReceiveReport(const uint8_t *report, uint16_t length, uint16_t vend
         else
         {
             emergency_buttons_down &= (uint8_t)~mask;
-            if (channel == supervised_channel && legacy_hat_is_valid(report[5]))
-                last_supervised_report = received_at;
+            if (channel == supervised_channel && !legacy_hat_is_valid(report[5]))
+                latch_emergency_stop();
         }
         taskEXIT_CRITICAL();
     }
@@ -321,30 +319,21 @@ static ArmResult process_motion_gesture(uint8_t channel, uint8_t mask, bool cent
     if (emergency_buttons_down != 0U || motion_state == CHASSIS_MOTION_SERIAL_ALLOWED)
         return ARM_NO_CHANGE;
 
-    const bool locked = motion_state == CHASSIS_MOTION_LOCKED;
-    if (!locked && channel != supervised_channel)
-        return ARM_NO_CHANGE;
-    const uint8_t buttons = locked ? ARM_BUTTONS : CONTROL_BUTTON_SELECT;
-    if (!arm_gesture_completed(channel, mask, buttons, centered))
-        return ARM_NO_CHANGE;
-
-    arm_gesture = (ArmGesture){0};
-    if (locked)
+    if (motion_state != CHASSIS_MOTION_LOCKED || !Permit_Ready())
     {
-        /* Physical bench firmware stays latched, even on the arm gesture.
-         * Only native test builds exercise the hand-only control path. */
-#if !defined(C26_HOST_STUB) || defined(__arm__) || defined(__CC_ARM)
+        arm_gesture = (ArmGesture){0};
         return ARM_NO_CHANGE;
-#else
-        Permit_ClearPad();
-        supervised_channel = channel;
-        last_supervised_report = pending_tick;
-        drive_enabled = true;
-        Chassis_ReleaseEmergencyStop();
-        return ARM_HAND_CONTROL;
-#endif
     }
-    return Chassis_AllowSerialControl() ? ARM_SERIAL_CONTROL : ARM_SERIAL_NEEDS_IDLE;
+    if (!arm_gesture_completed(channel, mask, ARM_BUTTONS, centered))
+        return ARM_NO_CHANGE;
+    arm_gesture = (ArmGesture){0};
+    if (!Chassis_ReleaseEmergencyStop())
+        return ARM_NO_CHANGE;
+    Permit_ClearPad();
+    supervised_channel = channel;
+    last_supervised_report = pending_tick;
+    drive_enabled = true;
+    return ARM_HAND_CONTROL;
 }
 
 static void process_voice_buttons(uint8_t channel, uint8_t mask, bool allowed)
@@ -407,7 +396,15 @@ void Gamepad_Process(void)
     {
         const bool centered = !moving && stick_offset(pending_report[2]) == 0
             && pending_report[5] == HAT_CENTERED;
+        if (supervised_channel != 0U && channel != supervised_channel && moving)
+        {
+            latch_emergency_stop();
+            taskEXIT_CRITICAL();
+            return;
+        }
         arm_result = process_motion_gesture(channel, mask, centered);
+        if (supervised_channel == channel)
+            last_supervised_report = pending_tick;
         if (emergency_buttons_down == 0U && (supervised_channel == 0U || supervised_channel == channel)) {
             const ChassisVelocity request = {(int16_t)vx, (int16_t)vy, (int16_t)wz};
             Permit_ReportPad(channel, request, pending_tick);
@@ -450,9 +447,5 @@ void Gamepad_Process(void)
         process_voice_buttons(channel, mask, handle_buttons);
     if (arm_result == ARM_HAND_CONTROL)
         printf("\r\n[STOP] Released for hand control\r\n");
-    else if (arm_result == ARM_SERIAL_CONTROL)
-        printf("\r\n[STOP] Serial armed\r\n");
-    else if (arm_result == ARM_SERIAL_NEEDS_IDLE)
-        printf("\r\n[STOP] Serial motion disabled in permit lab\r\n");
 #endif
 }

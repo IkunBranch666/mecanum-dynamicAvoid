@@ -1,4 +1,6 @@
 #include "permit.h"
+#include "battery.h"
+#include <stdlib.h>
 #include "chassis.h"
 #include "FreeRTOS.h"
 #include "gamepad.h"
@@ -20,12 +22,15 @@
 #define WHEEL_DIAMETER_M 0.097f
 #endif
 
-#define MAX_FORWARD_MM_S 1500
-#define MAX_LEFT_MM_S 1200
-#define MAX_YAW_MRAD_S 6280
+/* Limit the sum of translational and yaw contributions. This uniformly
+ * scales the wheel targets and does not change the requested direction. */
+#define ASSIST_WHEEL_MM_S 100
+#define ASSIST_YAW_MRAD_S 350
+#define STALL_MS 400U
+#define STALL_TARGET_M_S 0.040f
 
 #if !RF4_BOARD_F4C26
-#error This lab requires the F4C26 board configuration
+#error Hand assistance requires the F4C26 board configuration
 #endif
 
 #if RF4_BOARD_F4C26
@@ -36,13 +41,35 @@ static volatile ChassisMotionState motion_state = CHASSIS_MOTION_SERIAL_ALLOWED;
 
 static volatile ChassisVelocity target_velocity;
 static volatile ChassisVelocity measured_velocity;
-static int16_t limit_speed(int16_t speed, int16_t limit)
+static bool watching[MOTOR_COUNT];
+static uint32_t stationary_since[MOTOR_COUNT];
+
+static bool power_valid(void)
 {
-    if (speed > limit)
-        return limit;
-    if (speed < -limit)
-        return -limit;
-    return speed;
+    const BatterySample b = Battery_GetSample();
+    return b.valid && b.percent > 0U;
+}
+
+static bool encoder_stalled(unsigned int i, float target, float measured, uint32_t now)
+{
+    if (measured != 0.0f || (target > -STALL_TARGET_M_S && target < STALL_TARGET_M_S))
+    {
+        watching[i] = false;
+        return false;
+    }
+    if (!watching[i])
+    {
+        stationary_since[i] = now;
+        watching[i] = true;
+    }
+    return now - stationary_since[i] >= STALL_MS;
+}
+
+static void stop_all(void)
+{
+    for (unsigned int i = 0; i < MOTOR_COUNT; ++i)
+        watching[i] = false;
+    Motor_StopAll();
 }
 
 static bool velocity_is_zero(ChassisVelocity velocity)
@@ -68,20 +95,24 @@ void Chassis_LatchEmergencyStop(void)
     motion_state = CHASSIS_MOTION_LOCKED;
     clear_target();
     Permit_Revoke();
+    stop_all();
     __set_PRIMASK(interrupt_state);
 }
 
-void Chassis_ReleaseEmergencyStop(void)
+bool Chassis_ReleaseEmergencyStop(void)
 {
-    const uint32_t interrupt_state = __get_PRIMASK();
+    if (!Motor_Ready() || !power_valid() || CHASSIS_STOP_ASSERTED())
+        return false;
+    const uint32_t irq = __get_PRIMASK();
     __disable_irq();
-    if (motion_state == CHASSIS_MOTION_LOCKED)
+    const bool allowed = motion_state == CHASSIS_MOTION_LOCKED && Permit_BeginHand();
+    if (allowed)
     {
         clear_target();
-        Permit_Revoke();
         motion_state = CHASSIS_MOTION_HAND_ONLY;
     }
-    __set_PRIMASK(interrupt_state);
+    __set_PRIMASK(irq);
+    return allowed;
 }
 
 bool Chassis_AllowSerialControl(void)
@@ -142,29 +173,65 @@ void Chassis_ControlTick(void)
     measured_velocity = velocity;
     taskEXIT_CRITICAL();
 
-    const uint32_t interrupt_state = __get_PRIMASK();
-    __disable_irq();
-    const ChassisVelocity command = target_velocity;
-    const bool follow = Permit_Allow(command);
-    __set_PRIMASK(interrupt_state);
-    if (!follow || motion_state != CHASSIS_MOTION_HAND_ONLY
-        || velocity_is_zero(command) || CHASSIS_STOP_ASSERTED())
+    if (motion_state == CHASSIS_MOTION_HAND_ONLY &&
+        (!Motor_Ready() || !Permit_Ready() || CHASSIS_STOP_ASSERTED() || !power_valid()))
     {
-        Motor_StopAll();
+        Gamepad_LatchEmergencyStop();
         return;
     }
 
-    const float forward = limit_speed(command.forward_mm_s, MAX_FORWARD_MM_S) / 1000.0;
-    const float left = limit_speed(command.left_mm_s, MAX_LEFT_MM_S) / 1000.0;
-    const float yaw = limit_speed(command.yaw_mrad_s, MAX_YAW_MRAD_S) / 1000.0;
+    const uint32_t irq = __get_PRIMASK();
+    __disable_irq();
+    const ChassisVelocity command = target_velocity;
+    const bool follow = Permit_Allow(command);
+    __set_PRIMASK(irq);
+    if (!follow || velocity_is_zero(command))
+    {
+        stop_all();
+        return;
+    }
 
-    const int16_t pwm_a = Motor_UpdateSpeedPid(MOTOR_A, forward - left - yaw * YAW_LEVER_ARM_M, wheel_a);
-    const int16_t pwm_b = Motor_UpdateSpeedPid(MOTOR_B, forward + left + yaw * YAW_LEVER_ARM_M, wheel_b);
-    const int16_t pwm_c = Motor_UpdateSpeedPid(MOTOR_C, forward + left - yaw * YAW_LEVER_ARM_M, wheel_c);
-    const int16_t pwm_d = Motor_UpdateSpeedPid(MOTOR_D, forward - left + yaw * YAW_LEVER_ARM_M, wheel_d);
+    const int yaw = command.yaw_mrad_s;
+    const float peak = abs(command.forward_mm_s) + abs(command.left_mm_s)
+                     + abs(yaw) * YAW_LEVER_ARM_M;
+    float scale = peak > ASSIST_WHEEL_MM_S ? ASSIST_WHEEL_MM_S / peak : 1.0f;
+    if (abs(yaw) * scale > ASSIST_YAW_MRAD_S)
+        scale = (float)ASSIST_YAW_MRAD_S / abs(yaw);
 
-    Motor_SetPwm(MOTOR_A, RF4_BOARD_F4C26 ? -pwm_a : pwm_a);
-    Motor_SetPwm(MOTOR_B, pwm_b);
-    Motor_SetPwm(MOTOR_C, -pwm_c);
-    Motor_SetPwm(MOTOR_D, RF4_BOARD_F4C26 ? pwm_d : -pwm_d);
+    const float x = command.forward_mm_s * scale / 1000.0f;
+    const float y = command.left_mm_s * scale / 1000.0f;
+    const float rot = yaw * scale * YAW_LEVER_ARM_M / 1000.0f;
+    const float targets[MOTOR_COUNT] = {x-y-rot, x+y+rot, x+y-rot, x-y+rot};
+    const float actual[MOTOR_COUNT] = {(float)wheel_a,(float)wheel_b,(float)wheel_c,(float)wheel_d};
+    const uint32_t now = HAL_GetTick();
+    int16_t pwm[MOTOR_COUNT];
+    for (unsigned int i = 0; i < MOTOR_COUNT; ++i)
+    {
+        if (encoder_stalled(i, targets[i], actual[i], now))
+        {
+            Gamepad_LatchEmergencyStop();
+            return;
+        }
+        pwm[i] = Motor_UpdateSpeedPid((MotorId)i, targets[i], actual[i]);
+    }
+
+    /* The UART ISR may revoke or change the bitmap during PID computation.
+     * Commit all four wheel outputs only after checking it a second time. */
+    const uint32_t commit_irq = __get_PRIMASK();
+    __disable_irq();
+    if (motion_state == CHASSIS_MOTION_HAND_ONLY && !CHASSIS_STOP_ASSERTED()
+        && target_velocity.forward_mm_s == command.forward_mm_s
+        && target_velocity.left_mm_s == command.left_mm_s
+        && target_velocity.yaw_mrad_s == command.yaw_mrad_s && Permit_Allow(command))
+    {
+        Motor_SetPwm(MOTOR_A, -pwm[MOTOR_A]);
+        Motor_SetPwm(MOTOR_B,  pwm[MOTOR_B]);
+        Motor_SetPwm(MOTOR_C, -pwm[MOTOR_C]);
+        Motor_SetPwm(MOTOR_D,  pwm[MOTOR_D]);
+    }
+    else
+    {
+        stop_all();
+    }
+    __set_PRIMASK(commit_irq);
 }

@@ -37,6 +37,13 @@ class Preview:
         self.local = None
         self.last_scan = None
 
+    def validate_feedback(self, f):
+        if self.exchange and (f.moving or not f.battery):
+            raise RuntimeError('检测到非零轮速或电量为零，停止回传')
+
+    def wire_packet(self, packet):
+        return packet
+
     def poll(self, clock=monotonic_ms):
         if select.select([self.fd], [], [], 0)[0]:
             chunk = os.read(self.fd, 4096)
@@ -48,8 +55,7 @@ class Preview:
             if self.check and self.check.last_tx is not None and self.link.epoch != epoch:
                 raise RuntimeError('锁定反馈连续性中断，停止回传。原因 '+str(self.link.last_reset))
             for f in self.link.batch:
-                if self.exchange and (f.moving or not f.battery):
-                    raise RuntimeError('检测到非零轮速或电量为零，停止回传')
+                self.validate_feedback(f)
                 if self.check:
                     self.check.feedback(f)
             if self.link.confirmed(now) and self.link.last.seq != self.last_ack:
@@ -122,6 +128,7 @@ class Preview:
             raise ValueError('方向许可包校验失败')
         # Geometry can overlap the next 48-byte feedback. Consume and validate
         # it now, including any unsafe state, before writing the original decision.
+        b = self.wire_packet(b)
         count = self.link.valid
         reason = self._drain(now, clock)
         self.compute_arrivals += self.link.valid-count

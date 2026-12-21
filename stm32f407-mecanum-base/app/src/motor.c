@@ -1,7 +1,11 @@
 #include "motor.h"
 #include "tim.h"
 
-#define MOTOR_PWM_LIMIT 4200
+#if !defined(C26_HAND_ASSIST) || C26_HAND_ASSIST != 1
+#error The motor driver must only be built for the dedicated assisted target.
+#endif
+#define PWM_PERIOD 4200
+#define ASSIST_PWM_LIMIT 1200
 #define MOTOR_SPEED_KP 800
 #define MOTOR_SPEED_KD 400
 
@@ -36,22 +40,30 @@ static const MotorChannels pwm_channels[MOTOR_COUNT] = {
 
 static WheelPid wheel_pid[MOTOR_COUNT];
 
+static bool ready;
+
+bool Motor_Ready(void)
+{
+    return ready;
+}
+
 void Motor_Init(void)
 {
-    for (unsigned int motor = 0; motor < MOTOR_COUNT; ++motor)
-        HAL_TIM_Encoder_Start(encoder_timers[motor], TIM_CHANNEL_ALL);
-
-    /* This copy never starts a motor PWM channel on the target. */
-#if defined(C26_MOCK_TIMERS) && defined(C26_HOST_STUB) && !defined(__arm__) && !defined(__CC_ARM)
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4);
-    HAL_TIM_PWM_Start(&htim9, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim9, TIM_CHANNEL_2);
-    HAL_TIM_PWM_Start(&htim12, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim12, TIM_CHANNEL_2);
-#endif
+    /* TIM channels start with both compare registers at zero. Leave them
+     * untouched on a partial HAL failure and refuse every unlock request. */
+    ready = false;
+    for (unsigned int i = 0; i < MOTOR_COUNT; ++i)
+        if (HAL_TIM_Encoder_Start(encoder_timers[i], TIM_CHANNEL_ALL) != HAL_OK)
+            return;
+    for (unsigned int i = 0; i < MOTOR_COUNT; ++i)
+    {
+        const MotorChannels *p = &pwm_channels[i];
+        if (HAL_TIM_PWM_Start(p->timer, p->channel_a) != HAL_OK ||
+            HAL_TIM_PWM_Start(p->timer, p->channel_b) != HAL_OK)
+            return;
+    }
+    ready = true;
+    Motor_StopAll();
 }
 
 int16_t Motor_ReadEncoderTicks(MotorId motor)
@@ -80,10 +92,10 @@ int16_t Motor_UpdateSpeedPid(MotorId motor, float target, float measured)
 
     float error = target - measured;
     float output = pid->pwm + MOTOR_SPEED_KP * error + MOTOR_SPEED_KD * (error - pid->previous_error);
-    if (output > (float)MOTOR_PWM_LIMIT)
-        output = (float)MOTOR_PWM_LIMIT;
-    if (output < (float)-MOTOR_PWM_LIMIT)
-        output = (float)-MOTOR_PWM_LIMIT;
+    if (output > (float)ASSIST_PWM_LIMIT)
+        output = (float)ASSIST_PWM_LIMIT;
+    if (output < (float)-ASSIST_PWM_LIMIT)
+        output = (float)-ASSIST_PWM_LIMIT;
 
     pid->previous_error = error;
     pid->pwm = (int16_t)output;
@@ -92,24 +104,23 @@ int16_t Motor_UpdateSpeedPid(MotorId motor, float target, float measured)
 
 void Motor_SetPwm(MotorId motor, int16_t pwm)
 {
-#if !defined(C26_MOCK_TIMERS) || !defined(C26_HOST_STUB) || defined(__arm__) || defined(__CC_ARM)
-    pwm = 0; /* second independent bench inhibit */
-#endif
+    if (!ready)
+        return;
     const MotorChannels *channels = &pwm_channels[motor];
-    if (pwm > MOTOR_PWM_LIMIT)
-        pwm = MOTOR_PWM_LIMIT;
-    if (pwm < -MOTOR_PWM_LIMIT)
-        pwm = -MOTOR_PWM_LIMIT;
+    if (pwm > ASSIST_PWM_LIMIT)
+        pwm = ASSIST_PWM_LIMIT;
+    if (pwm < -ASSIST_PWM_LIMIT)
+        pwm = -ASSIST_PWM_LIMIT;
 
     if (pwm > 0)
     {
-        __HAL_TIM_SET_COMPARE(channels->timer, channels->channel_a, MOTOR_PWM_LIMIT);
-        __HAL_TIM_SET_COMPARE(channels->timer, channels->channel_b, MOTOR_PWM_LIMIT - pwm);
+        __HAL_TIM_SET_COMPARE(channels->timer, channels->channel_a, PWM_PERIOD);
+        __HAL_TIM_SET_COMPARE(channels->timer, channels->channel_b, PWM_PERIOD - pwm);
     }
     else
     {
-        __HAL_TIM_SET_COMPARE(channels->timer, channels->channel_b, MOTOR_PWM_LIMIT);
-        __HAL_TIM_SET_COMPARE(channels->timer, channels->channel_a, MOTOR_PWM_LIMIT + pwm);
+        __HAL_TIM_SET_COMPARE(channels->timer, channels->channel_b, PWM_PERIOD);
+        __HAL_TIM_SET_COMPARE(channels->timer, channels->channel_a, PWM_PERIOD + pwm);
     }
 }
 

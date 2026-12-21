@@ -1,4 +1,4 @@
-"""Bench link for a locked C26. No serial imports, velocity or arm messages."""
+"""Feedback profiles for locked NP and hand-only HA. No serial imports, velocity or arm messages."""
 from binascii import crc_hqx
 from collections import Counter
 from dataclasses import dataclass
@@ -6,6 +6,9 @@ import math
 from .permit import Decision, PermitEncoder, SYNC
 
 TRAILER = b'NP\x0c\x01'
+HAND_TRAILER = b'HA\x0c\x02'
+LOCKED_STATUS = (0xfc, 0xfd)
+HAND_STATUS = LOCKED_STATUS + (0xf4, 0xf5)
 NO_PAD, CENTER, CONFLICT = 255, 254, 253
 # This N10P driver stamps at publication. Reserve a sweep before that time.
 # This is a nominal bench estimate, not a measured upper bound on sensor delay.
@@ -25,15 +28,24 @@ class Sample:
     seq: int
     battery: int
     moving: bool = False
+    locked: bool = True
+    gate: int = 0x40
 
 
-def decode(data, now):
-    """Check the 36-byte prefix AND the locked, no-PWM extension as one record."""
+def decode(data, now, *, assisted=False):
+    """Require an explicit profile. Never infer permissions from a prefix."""
+    trailer = HAND_TRAILER if assisted else TRAILER
+    statuses = HAND_STATUS if assisted else LOCKED_STATUS
     if (len(data) != 48 or data[:2] != SYNC or data[35] != 0x7d
-            or data[34] != sum(data[:34]) & 255 or data[36:40] != TRAILER
+            or data[34] != sum(data[:34]) & 255 or data[36:40] != trailer
             or crc_hqx(data[:46], 0xffff) != int.from_bytes(data[46:], 'big')
-            or data[33] not in (0xfc, 0xfd) or data[32] > 100
-            or data[29] & 0x70 != 0x40):
+            or data[33] not in statuses or data[32] > 100
+            or data[29] & 0x70 != 0x40 and not assisted):
+        return None
+    gate = data[29] & 0xf0
+    locked = bool(data[33] & 8)
+    if assisted and (gate not in (0x40, 0xc0, 0x80, 0xe0, 0x90)
+                     or locked and gate not in (0x40, 0xc0)):
         return None
     code, channel = data[40:42]
     if code in (NO_PAD, CONFLICT):
@@ -46,12 +58,14 @@ def decode(data, now):
     if mask > 0x3ff or (not ready and mask):
         return None
     return Sample(int.from_bytes(data[29:32], 'big') & 0xfffff, now, code, channel,
-                  ready, mask, int.from_bytes(data[44:46], 'big'), data[32], any(data[14:20]))
+                  ready, mask, int.from_bytes(data[44:46], 'big'), data[32], any(data[14:20]), locked, gate)
 
 
 class BenchLink:
-    """Require live, ordered, locked records. An incompatible prefix cancels TX."""
-    def __init__(self, *, group_pairs=False):
+    """Require live, ordered records of a fixed profile. An incompatible prefix cancels TX."""
+    def __init__(self, *, group_pairs=False, assisted=False):
+        self.assisted = assisted
+        self.statuses = HAND_STATUS if assisted else LOCKED_STATUS
         self.group_pairs = group_pairs
         self.batch = []
         self.reasons = Counter()
@@ -96,7 +110,7 @@ class BenchLink:
             if len(self.buffer) < 36:
                 self.partial_reads += 1
                 return
-            if self.buffer[33] not in (0xfc, 0xfd) or self.buffer[35] != 0x7d:
+            if self.buffer[33] not in self.statuses or self.buffer[35] != 0x7d:
                 self.invalid += 1
                 self.reset('status_or_trailer')
                 del self.buffer[0]
@@ -105,7 +119,7 @@ class BenchLink:
                 self.partial_reads += 1
                 return
             b = bytes(self.buffer[:48])
-            f = decode(b, now)
+            f = decode(b, now, assisted=self.assisted)
             if f is None:
                 self.invalid += 1
                 self.reset('record_check')
